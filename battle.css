@@ -327,6 +327,58 @@
 .battle .bt-fx {
   z-index: 5;
 }
+.battle .bt-hint [data-do="cast"] {
+  border-color: #f6d497;
+  background: #f5d391;
+  color: #271908;
+  font-weight: bold;
+}
+.battle .bt-discount .cost {
+  background: radial-gradient(ellipse at 35% 20%, #9bffca, #13694d 54%, #062222);
+  box-shadow: 0 0 12px #7ef5ae;
+}
+.bt-reveal {
+  --lift: 35vh;
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  perspective: 800px;
+  background: radial-gradient(ellipse closest-side, #080c17d9, transparent);
+  animation: unveil 1.16s both;
+}
+.bt-reveal.rival {
+  --lift: -32vh;
+}
+.bt-reveal .card {
+  animation: turn-page 1.16s cubic-bezier(.2,.7,.2,1) both;
+  box-shadow: 0 0 0 2px #402913, 0 8px 35px #000, 0 0 28px var(--tint);
+}
+.bt-reveal .card::after {
+  background: linear-gradient(115deg, transparent 36%, #fff3cf30 46%, #fff9e18a, transparent 60%) 100% 0 / 400% 100%;
+  animation: glint .74s ease-out .16s both;
+}
+@keyframes glint {
+  to { background-position: 0 0; }
+}
+@keyframes unveil {
+  0%, 100% { opacity: 0; }
+  16%, 76% { opacity: 1; }
+}
+@keyframes turn-page {
+  0% { transform: translate3d(0, var(--lift), -280px) rotateY(-82deg) rotateZ(-22deg); }
+  32% { transform: translateZ(90px) rotateY(10deg) rotateZ(3deg); }
+  69% { transform: translateZ(45px) rotateY(-6deg) rotateZ(-2deg); }
+  100% { transform: translateZ(-300px) rotateX(74deg) scale(.12); filter: brightness(4); }
+}
+@media (max-height: 580px) {
+  .bt-reveal .card { zoom: .7; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bt-reveal, .bt-reveal .card, .bt-reveal .card::after {
+    animation: none;
+  }
+}
 .battle .bt-pop {
   position: absolute;
   transform: translate(-50%, -50%);

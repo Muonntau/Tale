@@ -38,7 +38,8 @@ button:disabled {
   cursor: default;
 }
 button:focus-visible,
-a:focus-visible {
+a:focus-visible,
+canvas:focus-visible {
   outline: 2px solid #ffe7a7;
   outline-offset: 3px;
 }
@@ -224,10 +225,20 @@ footer {
   stroke-width: 2;
 }
 .learn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   margin-top: 20px;
   color: #f7e7c6;
   font-size: 16px;
+}
+.learn button {
+  padding: 0 13px;
   text-shadow: 0 1px 5px black;
+}
+.learn button + button {
+  border-left: 1px solid #ffdc9377;
+  color: var(--gold);
 }
 .learn svg {
   margin-right: 7px;
@@ -456,6 +467,61 @@ footer {
 .card .life {
   right: 11px;
 }
+.card.event {
+  border-color: var(--tint);
+}
+.card.event:before {
+  background: linear-gradient(transparent 42%, #060910af 63%, #060910fc 84%);
+}
+.card.event:after {
+  border-radius: 6px 6px 18px 18px;
+  border-color: var(--tint);
+  opacity: 0.75;
+}
+.event-tag {
+  position: absolute;
+  right: 4px;
+  top: 9px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--tint);
+  border-right: none;
+  border-radius: 16px 0 0 16px;
+  padding: 4px 7px;
+  color: var(--tint);
+  background: #080d17e8;
+  font: 600 11px var(--title);
+  letter-spacing: 0.08em;
+}
+#shell .card .event-tag svg,
+.card .event-tag svg {
+  width: 12px;
+  height: 12px;
+  color: inherit;
+  fill: currentColor;
+}
+.card.event .plate {
+  inset: auto 13px 14px;
+  text-wrap: balance;
+}
+.event .plate strong {
+  height: auto;
+  font-size: 14px;
+  color: #fff6d8;
+}
+.event .plate small {
+  color: #fff9e8;
+  line-height: 1.2;
+  letter-spacing: 0;
+}
+.event .plate small:before {
+  content: "";
+  display: block;
+  height: 1px;
+  margin: 6px 0;
+  background: linear-gradient(90deg, transparent, var(--tint), transparent);
+}
 #shell .card svg,
 .card b svg {
   width: 15px;
@@ -491,6 +557,25 @@ dialog h2 {
   color: #f5dcaa;
   margin: 14px 0;
 }
+.types {
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 3vw, 32px);
+  border-bottom: 1px solid #876a4077;
+}
+.types button {
+  font: clamp(13px, 1.5vw, 16px) var(--title);
+  padding: 10px 0;
+}
+.types [aria-pressed="true"] {
+  color: var(--gold);
+  box-shadow: inset 0 -2px;
+}
+#count {
+  margin-left: auto;
+  color: #d3b988;
+  font-size: 14px;
+}
 .filters,
 #deckbar {
   gap: 12px;
@@ -518,6 +603,11 @@ input {
   z-index: 3;
   padding: 12px 0;
   border-bottom: 1px solid #8a7048;
+}
+.composition small {
+  display: block;
+  color: var(--gold);
+  white-space: nowrap;
 }
 #grid {
   display: grid;
@@ -575,12 +665,20 @@ dialog:has(.detail) {
 }
 .detail {
   display: grid;
-  grid-template-columns: 43% 1fr;
+  grid-template-columns: 43% minmax(0, 1fr);
   align-items: center;
   gap: 30px;
 }
+.preview {
+  text-align: center;
+}
+#figure {
+  font-size: 14px;
+  padding: 12px 16px;
+}
 .portrait {
   width: 100%;
+  margin-bottom: 14px;
   aspect-ratio: 4/5;
   background: radial-gradient(#41505a, #090e14);
   border: 1px solid #c09954;
@@ -592,6 +690,49 @@ dialog:has(.detail) {
   height: 100%;
   object-fit: contain;
   touch-action: none;
+}
+.portrait canvas {
+  cursor: grab;
+}
+.portrait canvas:active {
+  cursor: grabbing;
+}
+.tip {
+  font-size: 14px;
+  margin: 8px 0 0;
+}
+.related {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+  padding-top: 15px;
+  border-top: 1px solid #876a4077;
+}
+.related button {
+  flex: 1 1 170px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  color: var(--gold);
+  line-height: 1.2;
+}
+.related small {
+  display: block;
+  color: #d7d5cf;
+  font: 11px var(--title);
+  letter-spacing: 0.12em;
+  margin-bottom: 4px;
+}
+.related img {
+  width: 42px;
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  border: 1px solid #a58351;
+}
+dialog .related svg {
+  width: 14px;
 }
 .setup {
   text-align: center;
@@ -719,12 +860,16 @@ dialog:has(.detail) {
     right: -5%;
   }
   .detail {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 18px;
   }
   .portrait {
-    max-width: 230px;
-    margin: auto;
+    max-width: clamp(168px, 25dvh, 230px);
+    margin: 0 auto 10px;
+  }
+  .detail p {
+    margin: 10px 0;
+    line-height: 1.35;
   }
   dialog {
     padding: 44px 22px 24px;
@@ -754,7 +899,7 @@ dialog:has(.detail) {
   .embers {
     display: none;
   }
-  .tile {
-    transition: none;
+  .tile:hover {
+    transform: none;
   }
 }

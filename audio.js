@@ -131,9 +131,24 @@ function score() {
   });
   bar++;
 }
-export function sound(name) {
+export function sound(name, realm) {
   if (!init()) return;
   switch (name) {
+    case "cast": {
+      // Each realm resolves a different arpeggio on the spell's impact.
+      const melody = {
+        Ember: [50, 57, 62, 65, 69],
+        Tide: [81, 76, 74, 69, 64],
+        Thorn: [62, 69, 65, 74, 77],
+        Dusk: [57, 60, 64, 63, 50],
+        Dawn: [62, 66, 69, 76, 81],
+      }[realm];
+      rush(0, 0.55, 0.25, 480, 4400, 0.16);
+      melody.forEach((note, i) => harp(note, i * 0.11, 0.12));
+      rush(0.8, 0.64, 0.38, 3200, 180, 0.32);
+      tone(hz(melody[0] - 12), 1.16, 0.8, 0.2, "sine", 55, 0.065);
+      break;
+    }
     case "hit":
       rush(0, 0.14, 0.52, 950, 3900, 0.045);
       rush(0.065, 0.49, 0.9, 3200, 120);

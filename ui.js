@@ -1,3 +1,5 @@
+import { cards } from "./cards.js";
+import { events } from "./events.js";
 import { descriptions } from "./engine.js";
 export { sound } from "./audio.js";
 const paths = {
@@ -18,6 +20,13 @@ const paths = {
 export const icon = (n) =>
   `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[n]}"/></svg>`;
 export function cardHTML(c) {
+  if (c.skill === "Event")
+    return `<span class="card event ${c.realm}">
+      <img loading="lazy" src="./art/${c.id}.webp" alt="">
+      <i class="cost">${c.cost}</i>
+      <span class="event-tag">${icon("star")} Event</span>
+      <span class="plate"><strong>${c.name}</strong><small>${c.text}</small></span>
+    </span>`;
   return `<span class="card ${c.realm}"><img loading="lazy" src="./art/${c.id}.webp" alt=""><i class="cost">${c.cost}</i><span class="plate"><strong style="font-size:${c.name.length > 17 ? 12 : 15}px">${c.name}</strong><small>${c.skill}</small></span><b class="atk">${icon("attack")}${c.atk}</b><b class="life">${c.hp}${icon("health")}</b></span>`;
 }
 export function modal(html) {
@@ -46,32 +55,59 @@ export function modal(html) {
   return d;
 }
 export function inspect(c) {
+  const isEvent = c.skill === "Event",
+    entity = isEvent ? cards[c.source] : c,
+    related = isEvent ? [entity] : events.filter((e) => e.source === c.id),
+    illustration = `<img src="./art/${c.id}.webp" alt="${c.name}">`,
+    preview = isEvent ? "Cast in 3D" : "View 3D model";
   const d = modal(
-    `<div class="detail"><div class="portrait"><img src="./art/${c.id}.webp" alt="${c.name}"></div><div><div class="eyebrow">№ ${String(c.id + 1).padStart(3, "0")} · ${c.realm} · ${c.rarity}</div><h2>${c.name}</h2><em>${c.origin}</em><p>${c.lore}</p><h3>${c.cost} Cost · ${c.atk} Attack · ${c.hp} Health</h3><p><b>${c.skill}</b> — ${descriptions[c.skill]}</p><p>In 3D, drag to rotate or tap to strike.</p><button class="gold" id="figure">View 3D model</button> <a href="./art/${c.id}.webp" target="_blank">Full art ↗</a></div></div>`,
+    `<div class="detail">
+      <div class="preview">
+        <div class="portrait">${illustration}</div>
+        <button class="gold" id="figure">${preview}</button>
+        <a href="./art/${c.id}.webp" target="_blank">Full art ↗</a>
+        <p class="tip" hidden>Drag to rotate. Tap the model to ${isEvent ? "cast again" : "strike"}.</p>
+      </div>
+      <div>
+        <div class="eyebrow">№ ${String(c.id + 1).padStart(3, "0")} · ${c.realm} · ${c.rarity}</div>
+        <h2>${c.name}</h2><em>${c.origin}</em><p>${c.lore}</p>
+        ${isEvent
+          ? `<h3>${c.cost} Mana · Event</h3><p>${c.text}</p>
+            ${c.cost > 1 ? `<p>Costs 1 less mana while ${entity.name} is on your board.</p>` : ""}`
+          : `<h3>${c.cost} Mana · ${c.atk} Attack · ${c.hp} Health</h3>
+            <p><b>${c.skill}</b> — ${descriptions[c.skill]}</p>`}
+        <div class="related">
+          ${related.map((card) => `<button data-id="${card.id}"><img src="./art/${card.id}.webp" alt="">
+            <span><small>${isEvent ? "Entity" : "Event"}</small>${card.name}</span>${icon("next")}</button>`).join("")}
+        </div>
+      </div>
+    </div>`,
   );
-  let b = d.querySelector("#figure"),
+  const b = d.querySelector("#figure"),
     box = d.querySelector(".portrait"),
-    stop;
-  d.addEventListener("close", () => stop?.(), { once: true });
+    tip = d.querySelector(".tip");
+  let stop;
   b.onclick = async () => {
     if (stop) {
       stop();
-      stop = null;
-      box.innerHTML = `<img src="./art/${c.id}.webp" alt="">`;
-      b.textContent = "View 3D model";
+      box.innerHTML = illustration;
+      b.textContent = preview;
+      tip.hidden = true;
       return;
     }
     b.disabled = true;
     try {
-      const [T, { model }] = await Promise.all([
+      const [T, { model }, { magic }] = await Promise.all([
         import("./three.js"),
         import("./models.js"),
+        import("./effects.js"),
       ]);
       if (!b.isConnected || !d.open) return;
-      let r = new T.WebGLRenderer({ alpha: true, antialias: true }),
+      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches,
         s = new T.Scene(),
-        m = model(c),
-        camera = new T.PerspectiveCamera(35, 1, 0.01, 50);
+        m = model(entity),
+        camera = new T.PerspectiveCamera(35, 1, 0.01, 50),
+        r = new T.WebGLRenderer({ alpha: true, antialias: true });
       s.add(m, new T.HemisphereLight(0xfff4df, 0xc3acba, 1.7));
       for (let [x, y, z, col] of [
         [3, 4, 3, 0xffe2ae],
@@ -81,44 +117,80 @@ export function inspect(c) {
         l.position.set(x, y, z);
         s.add(l);
       }
-      box.replaceChildren(r.domElement);
       let angle = 0,
-        drag = false,
-        hit = -1000;
-      let ro = new ResizeObserver(() => {
+        dragStart,
+        progress = 1,
+        lastFrame = 0,
+        fx;
+      r.setPixelRatio(Math.min(devicePixelRatio, 1.7));
+      const ro = new ResizeObserver(() => {
         camera.aspect = box.clientWidth / box.clientHeight;
         camera.updateProjectionMatrix();
         camera.position.set(0, 1.1, Math.max(3.6, 3 / camera.aspect));
         camera.lookAt(0, 0.8, 0);
-        r.setSize(box.clientWidth * 1.6, box.clientHeight * 1.6, false);
-      });
-      ro.observe(box);
-      r.domElement.onpointerdown = (e) => {
-        drag = true;
-        r.domElement.setPointerCapture(e.pointerId);
-        hit = performance.now();
-      };
-      r.domElement.onpointermove = (e) => {
-        if (drag) angle += e.movementX * 0.016;
-      };
-      r.domElement.onlostpointercapture = () => (drag = false);
-      r.setAnimationLoop((t) => {
-        m.rotation.y = angle + Math.sin(t * 0.0008) * 0.22;
-        m.userData.animate?.(
-          t / 1000,
-          Math.min(1, Math.max(0, (t - hit) / 720)),
-        );
-        r.render(s, camera);
+        r.setSize(box.clientWidth, box.clientHeight, false);
       });
       stop = () => {
+        d.removeEventListener("close", stop);
         ro.disconnect();
         r.setAnimationLoop(null);
+        fx?.(1);
         r.dispose();
         r.forceContextLoss();
+        stop = undefined;
       };
+      d.addEventListener("close", stop, { once: true });
+      box.replaceChildren(r.domElement);
+      ro.observe(box);
+      function strike() {
+        fx?.(1);
+        fx = magic(
+          s,
+          c,
+          new T.Vector3(0, 0.85, 0),
+          new T.Vector3(0.15, 0.8, 0.75),
+          0.65,
+        );
+        progress = 0;
+      }
+      const canvas = r.domElement;
+      canvas.title = isEvent ? "Cast event" : "Strike";
+      canvas.setAttribute("role", "button");
+      canvas.tabIndex = 0;
+      canvas.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (!e.repeat) strike();
+        }
+      };
+      canvas.onpointerdown = (e) => {
+        dragStart = e.clientX;
+        canvas.setPointerCapture(e.pointerId);
+      };
+      canvas.onpointermove = (e) => {
+        if (canvas.hasPointerCapture(e.pointerId)) angle += e.movementX * 0.016;
+      };
+      canvas.onpointerup = (e) => {
+        if (Math.abs(e.clientX - dragStart) < 5) strike();
+      };
+      r.setAnimationLoop((t) => {
+        // Keep the impact visible even if first-frame shader compilation stalls.
+        progress = Math.min(1, progress + Math.min(t - lastFrame, 85) / 1100);
+        lastFrame = t;
+        const pose = reduced && progress < 1 ? 0.5 : progress;
+        m.rotation.y = angle + (reduced ? 0 : Math.sin(t * 0.0008) * 0.22);
+        m.userData.animate?.(reduced ? 0 : t / 1000, pose);
+        fx?.(pose);
+        if (progress === 1) fx = undefined;
+        r.render(s, camera);
+      });
       b.textContent = "Show illustration";
-      r.domElement.title = "Drag to rotate · Tap to strike";
+      tip.hidden = false;
+      d.scrollTop = 0;
+      if (isEvent) strike();
     } catch {
+      stop?.();
+      box.innerHTML = illustration;
       b.textContent = "3D unavailable on this device";
     } finally {
       b.disabled = false;

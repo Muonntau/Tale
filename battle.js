@@ -1,9 +1,11 @@
 import * as T from "./three.js";
 import { model } from "./models.js";
-import { cards } from "./cards.js";
+import { allCards } from "./catalogue.js";
+import { magic } from "./effects.js";
 import {
   createGame,
   legalActions,
+  manaCost,
   act,
   chooseAI,
   descriptions,
@@ -27,6 +29,7 @@ const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const dispose = (obj) => {
   obj.removeFromParent();
   obj.traverse((o) => {
+    if (o.isInstancedMesh) o.dispose();
     o.geometry?.dispose();
     for (const m of [].concat(o.material || [])) {
       m.map?.dispose();
@@ -70,6 +73,10 @@ function stage(field) {
     /* The illustrated board remains playable without WebGL. */
   }
   scene.add(new T.HemisphereLight(0xfff0db, 0xc7b3e1, 1.8));
+  // A shared light avoids recompiling every material as the number of
+  // simultaneous bursts changes during an area spell.
+  const flare = new T.PointLight(0xffffff, 0);
+  scene.add(flare);
   for (const [color, intensity, x, y, z] of [
     [0xffd799, 2.4, -3, 6, 4],
     [0x77ddff, 3, 2, 3, -4],
@@ -258,7 +265,7 @@ function stage(field) {
           group,
         );
         shield.position.y = 0.74;
-        units.set(u.uid, { group, body, shield, born: performance.now() });
+        units.set(u.uid, { group, body, shield, card: u, born: performance.now() });
       }
       const e = units.get(u.uid);
       e.i = i;
@@ -278,21 +285,26 @@ function stage(field) {
     scene.add(group);
     const ring = flat(new T.RingGeometry(0.87, 1, 56), color, 1, group);
     ring.position.y = 0.08;
-    const light = new T.PointLight(color, 4 * scale * scale, 5 * scale);
-    light.position.y = 1;
-    group.add(light);
-    const particles = Array.from({ length: 24 }, () => {
-      const o = mesh(
-        new T.OctahedronGeometry(0.025 + Math.random() * 0.055),
-        new T.MeshBasicMaterial({
-          color: Math.random() < 0.3 ? 0xffefbe : color,
-        }),
-        group,
-      );
+    flare.position.copy(group.position);
+    flare.position.y = scale;
+    flare.color.setHex(color);
+    flare.distance = 5 * scale;
+    flare.userData.start = performance.now();
+    const shards = new T.InstancedMesh(
+      new T.OctahedronGeometry(),
+      new T.MeshBasicMaterial(),
+      24,
+    );
+    group.add(shards);
+    shards.frustumCulled = false;
+    const pose = new T.Object3D();
+    const particles = Array.from({ length: shards.count }, (_, index) => {
+      shards.setColorAt(index, new T.Color(Math.random() < 0.3 ? 0xffefbe : color));
       const a = Math.random() * 6.28,
         d = 0.6 + Math.random() * 1.1;
       return {
-        o,
+        index,
+        size: 0.025 + Math.random() * 0.055,
         x: Math.cos(a) * d,
         z: Math.sin(a) * d,
         y: 1 + Math.random() * 2,
@@ -304,23 +316,50 @@ function stage(field) {
       step(t) {
         ring.scale.setScalar(0.2 + t * 1.65);
         ring.material.opacity = 1 - t;
-        light.intensity = 5 * scale * scale * (1 - t);
-        for (const { o, x, z, y } of particles) {
-          o.position.set(x * t, up ? y * t : 0.6 + y * t - 3 * t * t, z * t);
-          o.scale.setScalar(1 - t);
-          o.rotation.z = t * 8;
+        for (const { index, size, x, z, y } of particles) {
+          pose.position.set(x * t, up ? y * t : 0.6 + y * t - 3 * t * t, z * t);
+          pose.scale.setScalar(size * (1 - t));
+          pose.rotation.z = t * 8;
+          pose.updateMatrix();
+          shards.setMatrixAt(index, pose.matrix);
         }
+        shards.instanceMatrix.needsUpdate = true;
       },
     });
   }
+  // Hero anchors sit at the edges of the stage. Keep the impact inside
+  // the canvas even when the camera is looking down on a tall miniature.
+  function anchor(i) {
+    const v = world(i);
+    v.y = 0.7 * scale;
+    if (i < 0) v.z += (v.y * cos + (i === -1 ? 0.24 : -0.35)) / sin;
+    return v;
+  }
+  function spell(card, from, to, duration) {
+    if (!renderer || reduced) return;
+    effects.push({
+      start: performance.now(),
+      duration,
+      step: magic(scene, card, from, to, scale),
+    });
+  }
+  function cast(card, side, dest, duration) {
+    const from = new T.Vector3(0, 0.8 * scale, 0.8 * scale * cos / sin);
+    const to = dest == null ? anchor(side ? 7 : 2) : anchor(dest);
+    spell(card, from, to, duration);
+  }
   function attack(uid, target, duration) {
     const e = units.get(uid);
-    if (e) e.strike = { start: performance.now(), target, duration };
+    if (!e || reduced) return;
+    e.strike = { start: performance.now(), target, duration };
+    spell(e.card, anchor(e.i), anchor(target), duration);
   }
   function draw(now) {
     if (stopped || !renderer) return;
     frame = requestAnimationFrame(draw);
     const t = now / 1000;
+    if (flare.userData.start !== undefined)
+      flare.intensity = 5 * scale * scale * clamp(1 - (now - flare.userData.start) / 570);
     const drift = reduced ? 0 : t;
     for (let j = 0; j < 90; j++) {
       dust[j * 3] =
@@ -339,16 +378,20 @@ function stage(field) {
       const { group, body, i } = e;
       let a = 0;
       group.position.copy(world(i));
-      group.rotation.y = i >= 5 ? 0.28 : Math.PI - 0.61;
+      // Show the faces of both rows at rest, then turn into the attack.
+      const facing = (i % 5 > 2 ? -1 : 1) * (i >= 5 ? 0.33 : 0.86);
+      group.rotation.y = facing;
       if (e.strike) {
         a = clamp((now - e.strike.start) / e.strike.duration);
         const f = ease(a < 0.44 ? a / 0.44 : (1 - a) / 0.56);
         const target = world(e.strike.target);
-        group.rotation.y = Math.atan2(
+        const heading = Math.atan2(
           target.x - group.position.x,
           target.z - group.position.z,
         );
-        group.position.lerp(target, reduced ? 0 : 0.81 * f);
+        const turn = Math.atan2(Math.sin(heading - facing), Math.cos(heading - facing));
+        group.rotation.y += turn * ease(clamp(Math.min(a, 1 - a) * 5));
+        group.position.lerp(target, 0.81 * f);
         group.position.y += scale * 0.45 * f;
         if (a === 1) e.strike = null;
       }
@@ -358,10 +401,10 @@ function stage(field) {
     }
     for (let j = effects.length - 1; j >= 0; j--) {
       const fx = effects[j],
-        p = clamp((now - fx.start) / 570);
+        p = clamp((now - fx.start) / (fx.duration ?? 570));
       fx.step(p);
       if (p >= 1) {
-        dispose(fx.group);
+        if (fx.group) dispose(fx.group);
         effects.splice(j, 1);
       }
     }
@@ -375,11 +418,13 @@ function stage(field) {
     point,
     sync,
     attack,
+    cast,
     burst,
     webgl: !!renderer,
     stop() {
       stopped = true;
       cancelAnimationFrame(frame);
+      for (const fx of effects) if (!fx.group) fx.step(1);
       dispose(scene);
       renderer?.dispose();
       renderer?.forceContextLoss();
@@ -390,9 +435,9 @@ function stage(field) {
 export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
   const state = createGame(deckIds, enemyIds),
     [me, foe] = state.players;
-  const catalogue = new Map(cards.map((c) => [c.id, c]));
+  const catalogue = new Map(allCards.map((c) => [c.id, c]));
   const avatars = [deckIds, enemyIds].map((ids) =>
-    ids.reduce((a, b) =>
+    ids.map((id) => catalogue.get(id).source ?? id).reduce((a, b) =>
       catalogue.get(a).cost >= catalogue.get(b).cost ? a : b,
     ),
   );
@@ -425,21 +470,22 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       (a) =>
         picked &&
         (picked.hand
-          ? a.type === "play" && a.id === picked.id
+          ? a.id === picked.id
           : a.type === "attack" && a.uid === picked.uid),
     );
-  const spot = (a) =>
-    a.type === "play"
-      ? a.slot
-      : a.target === null
-        ? -1
-        : key(1, foe.board.find((u) => u.uid === a.target).slot);
+  function spot(a) {
+    if (a.type === "play") return a.slot;
+    if (a.target === null) return -1;
+    if (a.target === undefined) return undefined;
+    const ally = me.board.find((u) => u.uid === a.target);
+    return ally ? ally.slot : key(1, foe.board.find((u) => u.uid === a.target).slot);
+  }
   const btn = (action, text) =>
     `<button class="bt-btn" data-do="${action}">${text}</button>`;
-  function hero(i, target) {
+  function hero(i, target, verb) {
     const p = state.players[i];
-    return `<button class="bt-hero" data-do="${i && target ? "face" : "hero" + i}" title="${i && target ? "Attack rival hero" : "View hero and discard pile"}">
-      <img src="art/${avatars[i]}.webp" alt=""><span><strong>${i ? (target ? "Attack rival" : "Rival · " + difficulty) : "You"}</strong>
+    return `<button class="bt-hero" data-do="${i && target ? "face" : "hero" + i}" title="${i && target ? verb + " rival hero" : "View hero and discard pile"}">
+      <img src="art/${avatars[i]}.webp" alt=""><span><strong>${i ? (target ? verb + " rival" : "Rival · " + difficulty) : "You"}</strong>
       &nbsp; <em>♥ ${p.hp}</em> &nbsp; <span class="bt-mana" title="Mana">◆ ${p.mana}/${p.maxMana}</span>
       <small>${p.deck.length} in deck · ${p.hand.length} in hand</small></span></button>`;
   }
@@ -474,8 +520,10 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
         ? me.board.find((u) => u.uid === picked.uid)
         : null;
     const face = targets.includes(-1);
+    const casting = picked?.hand && catalogue.get(picked.id).skill === "Event";
+    const verb = casting ? "Target" : "Attack";
     q(".bt-rival").classList.toggle("bt-target", face);
-    q(".bt-rival").innerHTML = hero(1, face);
+    q(".bt-rival").innerHTML = hero(1, face, verb);
     q(".bt-self").innerHTML = hero(0, false);
     q(".bt-round").textContent = "Round " + state.round;
     q(".bt-end").disabled = !ready();
@@ -487,14 +535,14 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       const name = u
         ? u.name + ", " + u.atk + " attack, " + u.hp + " health, " + u.skill
         : "space " + ((i % 5) + 1);
-      const title = (target ? (u ? "Attack " : "Summon in ") : "") + name;
+      const title = (target ? (u ? verb + " " : "Summon in ") : "") + name;
       return `<button class="bt-slot ${target ? "bt-target" : ""} ${active ? "bt-picked" : ""} ${u?.ready && i < 5 && ready() ? "bt-ready" : ""}"
         data-do="slot" data-i="${i}" aria-label="${title}" title="${title}" ${!u && !target ? "disabled" : ""}>
         ${!board.webgl ? (u ? '<img class="bt-sprite" src="art/' + u.id + '.webp" alt="">' : '<span class="bt-empty"></span>') : ""}
         ${
           u
             ? `<span class="bt-plate"><b>${u.atk}</b><span>${u.name}</span><b>${u.hp}</b></span>
-        <span class="bt-skill"><span class="bt-short">${u.name}</span>${u.ready && i < 5 ? "✦ " : ""}${(u.skill === "Ward" && !u.ward) || u.reborn ? "Spent" : u.skill}</span>${target ? '<span class="bt-aim">Attack</span>' : ""}`
+        <span class="bt-skill"><span class="bt-short">${u.name}</span>${u.frozen ? "❄ Frozen · " : u.ready && i < 5 ? "✦ " : ""}${u.ward && u.skill !== "Ward" ? "Ward · " : ""}${(u.skill === "Ward" && !u.ward) || u.reborn ? "Spent" : u.skill}</span>${target ? '<span class="bt-aim">' + verb + '</span>' : ""}`
             : target
               ? '<span class="bt-add">＋</span>'
               : ""
@@ -502,10 +550,14 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
     }).join("");
     const scroll = hand.scrollLeft;
     hand.innerHTML = me.hand
-      .map(
-        (c) =>
-          `<button class="bt-card ${actions.some((a) => a.id === c.id) ? "" : "bt-dim"} ${picked?.hand && picked.id === c.id ? "bt-picked" : ""}" data-do="hand" data-id="${c.id}" aria-label="${c.name}, ${c.cost} mana, ${c.skill}" title="${c.name} · ${descriptions[c.skill]}">${cardHTML(c)}</button>`,
-      )
+      .map((c) => {
+        const cost = manaCost(c, me);
+        const classes = ["bt-card"];
+        if (cost < c.cost) classes.push("bt-discount");
+        if (!actions.some((a) => a.id === c.id)) classes.push("bt-dim");
+        if (picked?.hand && picked.id === c.id) classes.push("bt-picked");
+        return `<button class="${classes.join(" ")}" data-do="hand" data-id="${c.id}" aria-label="${c.name}, ${cost} mana, ${c.text ?? c.skill}" title="${c.name} · ${c.text ?? descriptions[c.skill]}">${cardHTML({ ...c, cost })}</button>`;
+      })
       .join("");
     let title = state.turn ? "Rival’s turn" : "Your turn",
       tip = last;
@@ -513,26 +565,27 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       if (picked) {
         const c = catalogue.get(picked.id);
         title = c.name;
-        tip =
-          (picked.hand
-            ? targets.length
-              ? "Choose a glowing space."
-              : c.cost > me.mana
-                ? "Not enough mana."
-                : "Your board is full."
-            : targets.length
-              ? face
-                ? "Choose a rival entity or hero."
-                : "Attack a Guard first."
-              : "This entity cannot attack yet.") +
-          " " +
-          btn("inspect", "Inspect") +
-          btn("cancel", "Cancel");
+        if (casting) {
+          const cost = manaCost(c, me);
+          if (cost < c.cost) title += " · −1 mana";
+          tip = c.text + " ";
+          if (cost > me.mana) tip += "Not enough mana.";
+          else if (!targets.length) tip += "No valid target.";
+          else if (targets.includes(undefined)) tip += btn("cast", "Cast event");
+          else tip += "Choose a target.";
+        } else if (picked.hand) {
+          tip = targets.length ? "Choose a glowing space." :
+            c.cost > me.mana ? "Not enough mana." : "Your board is full.";
+        } else {
+          tip = !targets.length ? "This entity cannot attack yet." :
+            face ? "Choose a rival entity or hero." : "Attack a Guard first.";
+        }
+        tip += " " + btn("inspect", "Inspect") + btn("cancel", "Cancel");
       } else if (actions.length === 1) tip = "No moves left. End your turn.";
       else
         tip = actions.some((a) => a.type === "attack")
           ? "Select a marked ally to attack."
-          : "Select a card below to summon.";
+          : "Select a card below to play.";
     }
     q(".bt-hint").innerHTML = "<strong>" + title + "</strong>" + tip;
     board.sync(state, targets, selected?.slot ?? -3);
@@ -587,9 +640,31 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       "result",
       won ? "Victory" : "Defeat",
       `<p>${won ? "Your tale prevails." : "Your rival claims this chapter."}</p>
-      <p>Round ${state.round} · ${me.hp} to ${foe.hp} health</p><p>${me.grave.length} allies fallen · ${foe.grave.length} rivals fallen</p>`,
+      <p>Round ${state.round} · ${me.hp} to ${foe.hp} health</p><p>Cards discarded · You ${me.grave.length} · Rival ${foe.grave.length}</p>`,
       '<button class="bt-end" data-do="finish">Continue</button>',
     );
+  }
+  async function reveal({ card, side, target, cost }, locations) {
+    const node = document.createElement("div");
+    node.className = "bt-reveal" + (side ? " rival" : "");
+    node.innerHTML = cardHTML({ ...card, cost });
+    node.querySelector("img").loading = "eager";
+    q(".bt-fx").append(node);
+    sound("cast", card.realm);
+    await wait(810);
+    if (closed) return;
+    if (!reduced) {
+      // A targeted event follows its chosen unit even if it fell during
+      // resolution. Area spells land in the middle of the affected row.
+      let dest;
+      if (target === null) dest = side ? -2 : -1;
+      else if (target !== undefined) dest = locations.get(target);
+      else if (card.effect === "storm") dest = key(1 - side, 2);
+      else if (["study", "mend", "draw"].includes(card.effect)) dest = side ? -1 : -2;
+      board.cast(card, side, dest, 900);
+      await wait(450);
+    }
+    node.remove();
   }
   async function move(a) {
     const locations = new Map();
@@ -598,7 +673,13 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
     );
     const events = act(state, a);
     for (const e of events) history.push(e.text);
-    last = events[0].text;
+    last = a.type === "end" ? "" : events[0].text;
+    if (a.type === "cast") {
+      const { card, side } = events[0];
+      q(".bt-hint").innerHTML = `<strong>${side ? "Rival casts" : "You cast"} ${card.name}</strong>${card.text}`;
+    } else if (a.type === "attack") {
+      q(".bt-hint").textContent = last;
+    }
     if (a.type === "attack") {
       const dest =
         a.target === null
@@ -606,8 +687,8 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
             ? -2
             : -1
           : locations.get(a.target);
-      board.attack(a.uid, dest, 640);
-      await wait(270);
+      board.attack(a.uid, dest, 800);
+      await wait(reduced ? 100 : 400);
       if (closed) return;
       sound("hit");
       board.burst(dest, 0xff963c);
@@ -621,11 +702,15 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
           ],
           { duration: 150 },
         );
+    } else if (a.type === "cast") {
+      await reveal(events[0], locations);
+      if (closed) return;
     } else if (a.type === "play") sound("play");
     else {
       sound("turn");
       effect(0, state.turn ? "Rival’s turn" : "Your turn", false, true);
     }
+    const impacts = new Set();
     for (const e of events) {
       const i = e.unit
         ? key(e.side, e.unit.slot)
@@ -639,10 +724,13 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       if (e.type === "death") board.burst(i, 0xbb83ff, true);
       if (e.type === "damage") effect(i, "−" + e.amount);
       if (e.type === "heal") effect(i, "+" + e.amount, true);
-      if (e.type === "buff") effect(i, "+1", true);
+      if (e.type === "buff") effect(i, e.label ?? "+1", e.side === events[0].side);
       if (e.type === "ward") effect(i, "Ward", true);
+      if (a.type === "cast" && ["buff", "damage", "heal", "ward"].includes(e.type))
+        impacts.add(i);
     }
-    if (a.type === "attack") await wait(375);
+    for (const i of impacts) board.burst(i, realms[events[0].card.realm], true);
+    if (a.type === "attack" && !reduced) await wait(400);
     render();
     await wait(a.type === "end" ? 520 : 220);
   }
@@ -710,7 +798,7 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       return panel(
         "help",
         "How to duel",
-        '<div class="bt-copy"><p>Choose a hand card, then a glowing space. Select a marked ally and choose a rival entity or the rival portrait to attack. The left number is attack and the right is health. Tap a hero to see discards.</p>' +
+        '<div class="bt-copy"><p>Select an entity and a glowing space to summon it. For an event, select a highlighted target or press Cast event. Select a marked ally and choose a rival entity or the rival portrait to attack. The left number is attack and the right is health. Tap a hero to see discards.</p>' +
           rules
             .split("\n\n")
             .map((t) => "<p>" + t + "</p>")
@@ -757,6 +845,8 @@ export function startBattle(root, deckIds, enemyIds, difficulty, onExit) {
       return submit(allowed().find((a) => a.type === "end"));
     if (action === "face")
       return submit(matching().find((a) => spot(a) === -1));
+    if (action === "cast")
+      return submit(matching().find((a) => a.type === "cast" && a.target === undefined));
     if (action === "inspect" && picked)
       return inspect(catalogue.get(picked.id));
     if (action === "hand") {

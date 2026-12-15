@@ -1,6 +1,6 @@
 // Tale's rules have no DOM dependencies. Deck and hand entries are immutable
 // catalogue cards. Summoning creates a separate, mutable unit with its own uid.
-import { cards } from "./cards.js";
+import { allCards } from "./catalogue.js";
 
 export const descriptions = {
   Guard: "Enemies must attack a Guard before any other target.",
@@ -21,13 +21,16 @@ export const descriptions = {
 export const rules = [
   "Bring 20 different cards from any realms. Both heroes begin with 25 health. Reduce the opposing hero to zero to win.",
   "Both players open with four cards. Your mana refills every turn. You have one crystal per round, up to ten. The second player gets one bonus crystal during rounds one and two. Draw a card each turn except the first turn of the match.",
-  "Spend mana to summon entities into any of five open slots. Position does not limit attacks. You may summon and attack in any order.",
+  "Spend mana to summon entities into any of five open slots. Position does not limit attacks. You may summon, cast and attack in any order.",
+  "Events go straight to the discard pile when cast. They cost mana but need no open slot. Choose a highlighted target or confirm an untargeted event. Events ignore Guard and cause no retaliation. Healing alone requires a wounded ally or hero.",
+  "Each event belongs to an entity’s tale. If you have that entity on your board, its event costs one less mana, to a minimum of one.",
+  "Event stat changes last until defeat. Extra health also raises maximum health. Ward blocks one hit, including event damage, and cannot stack. A frozen entity cannot attack on its next turn, but can defend. Ward does not stop freezing.",
   "Each entity can attack once per turn, starting the turn after it arrives. Rush allows an immediate attack. If the enemy has Guards, you must attack one of them first. Otherwise you can attack any enemy or the opposing hero.",
-  "Entities deal their attack values to each other simultaneously. Damage persists. An entity with no health left leaves play. Heroes do not retaliate. Healing cannot exceed starting health.",
+  "Entities deal their attack values to each other simultaneously. Damage persists. An entity with no health left leaves play. Heroes do not retaliate. Healing cannot exceed maximum health.",
   "End your turn to pass play. Unspent mana does not carry over. A tenth card in hand is discarded. Each attempted draw from an empty deck costs health, starting at one and increasing by one each time.",
 ].join("\n\n");
 
-const catalogue = new Map(cards.map((c) => [c.id, c]));
+const catalogue = new Map(allCards.map((c) => [c.id, c]));
 function player(ids, count, random) {
   if (
     ids.length !== 20 ||
@@ -58,16 +61,65 @@ export function createGame(deckIds, enemyIds, random = Math.random) {
   return { players, turn: 0, round: 1, winner: null, nextUid: 1 };
 }
 
+export function manaCost(card, player) {
+  if (card.skill === "Event" && player.board.some((u) => u.id === card.source))
+    return Math.max(1, card.cost - 1);
+  return card.cost;
+}
+
+// An omitted target means a single confirmation, null is the opposing hero,
+// and a numeric uid always identifies an entity, independent of its slot.
+function addCasts(actions, card, me, them) {
+  const move = { type: "cast", id: card.id };
+  switch (card.effect) {
+    case "bless":
+    case "ward":
+      for (const u of me.board) actions.push({ ...move, target: u.uid });
+      break;
+    case "bolt":
+    case "strike":
+    case "drain":
+    case "frost":
+    case "weaken":
+      for (const u of them.board)
+        if (card.effect !== "weaken" || u.atk > 0)
+          actions.push({ ...move, target: u.uid });
+      if (card.effect === "bolt") actions.push({ ...move, target: null });
+      break;
+    case "storm":
+      if (them.board.length) actions.push(move);
+      break;
+    case "rally":
+      if (me.board.length) actions.push(move);
+      break;
+    case "mend":
+    case "feast":
+      if (
+        me.hp < me.maxHp ||
+        (card.effect === "feast" && me.board.some((u) => u.hp < u.maxHp))
+      )
+        actions.push(move);
+      break;
+    case "draw":
+    case "study":
+      actions.push(move);
+      break;
+  }
+}
+
 export function legalActions(s) {
   if (s.winner !== null) return [];
   const me = s.players[s.turn],
     them = s.players[1 - s.turn],
     actions = [];
-  for (const c of me.hand)
-    if (c.cost <= me.mana)
+  for (const c of me.hand) {
+    if (manaCost(c, me) > me.mana) continue;
+    if (c.skill === "Event") addCasts(actions, c, me, them);
+    else
       for (let slot = 0; slot < 5; ++slot)
         if (!me.board.some((u) => u.slot === slot))
           actions.push({ type: "play", id: c.id, slot });
+  }
   const guards = them.board.filter((u) => u.skill === "Guard");
   const targets = guards.length
     ? guards.map((u) => u.uid)
@@ -81,8 +133,10 @@ export function legalActions(s) {
 }
 
 export function act(s, action) {
-  const a = legalActions(s).find((move) =>
-    Object.keys(move).every((k) => move[k] === action?.[k]),
+  const a = legalActions(s).find(
+    (move) =>
+      move.target === action?.target &&
+      Object.keys(move).every((k) => move[k] === action?.[k]),
   );
   if (!a) throw new Error("Illegal Tale action");
   return resolve(s, a);
@@ -97,13 +151,13 @@ function resolve(s, a) {
   const emit = (type, side, text, extra) =>
     events.push({ type, side, text, ...extra });
   const hero = (i) => (i === 0 ? "Your hero" : "Enemy hero");
-  function heal(i, amount) {
-    const p = s.players[i];
+  function heal(i, amount, u) {
+    const p = u || s.players[i];
     amount = Math.min(amount, p.maxHp - p.hp);
     if (amount <= 0) return;
     p.hp += amount;
-    emit("heal", i, hero(i) + " recovers " + amount + " health.", {
-      uid: null,
+    emit("heal", i, (u?.name || hero(i)) + " recovers " + amount + " health.", {
+      uid: u?.uid ?? null,
       amount,
     });
   }
@@ -162,6 +216,7 @@ function resolve(s, a) {
         maxHp: 1,
         atk: 1,
         ready: false,
+        frozen: false,
         reborn: true,
       };
       p.board[index] = next;
@@ -171,22 +226,103 @@ function resolve(s, a) {
       p.grave.push(catalogue.get(u.id));
     }
   }
+  function spendCard() {
+    const [card] = me.hand.splice(
+      me.hand.findIndex((c) => c.id === a.id),
+      1,
+    );
+    const cost = manaCost(card, me);
+    me.mana -= cost;
+    return { card, cost };
+  }
+  function cast({ card, cost }) {
+    const { effect, amount } = card,
+      ally = me.board.find((u) => u.uid === a.target),
+      enemy = them.board.find((u) => u.uid === a.target);
+    me.grave.push(card);
+    emit(
+      "cast",
+      side,
+      (side === 0 ? "You cast " : "Your rival casts ") + card.name + ".",
+      { card, target: a.target, cost },
+    );
+    function buff(i, u, label, text) {
+      emit("buff", i, u.name + " " + text + ".", { uid: u.uid, label });
+    }
+    switch (effect) {
+      case "bolt":
+      case "strike":
+      case "drain":
+      case "frost": {
+        const dealt = damage(foe, enemy, amount);
+        if (effect === "drain") heal(side, dealt);
+        if (effect === "frost" && enemy.hp > 0) {
+          enemy.frozen = true;
+          enemy.ready = false;
+          buff(foe, enemy, "Frozen", "cannot attack next turn");
+        }
+        reap(foe, enemy);
+        break;
+      }
+      case "storm":
+        // Defeat and Rebirth can change the board while the storm resolves.
+        for (const u of [...them.board]) {
+          damage(foe, u, amount);
+          reap(foe, u);
+        }
+        break;
+      case "mend":
+      case "feast":
+      case "study":
+        heal(side, amount);
+        if (effect === "feast")
+          for (const u of me.board) heal(side, amount, u);
+        if (effect === "study") draw(side);
+        break;
+      case "draw":
+        for (let i = 0; i < amount && me.hp > 0; i++) draw(side);
+        break;
+      case "bless":
+      case "ward": {
+        ally.hp += amount;
+        ally.maxHp += amount;
+        if (effect === "ward") {
+          ally.ward = true;
+          buff(side, ally, "Ward/+" + amount, "gains Ward and +" + amount + " health");
+        } else {
+          ally.atk += amount;
+          const bonus = "+" + amount + "/+" + amount;
+          buff(side, ally, bonus, "gains " + bonus);
+        }
+        break;
+      }
+      case "rally":
+        for (const u of me.board) {
+          u.atk += amount;
+          buff(side, u, "+" + amount, "gains " + amount + " attack");
+        }
+        break;
+      case "weaken": {
+        const lost = Math.min(enemy.atk, amount);
+        enemy.atk -= lost;
+        buff(foe, enemy, "−" + lost, "loses " + lost + " attack");
+        break;
+      }
+    }
+  }
   if (a.type === "end") {
     s.turn = foe;
     if (foe === 0) ++s.round;
     them.maxMana = Math.min(10, s.round) + (foe === 1 && s.round <= 2 ? 1 : 0);
     them.mana = them.maxMana;
-    them.board.forEach((u) => {
-      u.ready = true;
-    });
+    for (const u of me.board) if (u.frozen) u.frozen = false;
+    for (const u of them.board) u.ready = !u.frozen;
     emit("turn", foe, foe === 0 ? "Your turn." : "Rival’s turn.");
     draw(foe);
+  } else if (a.type === "cast") {
+    cast(spendCard());
   } else if (a.type === "play") {
-    const [card] = me.hand.splice(
-      me.hand.findIndex((c) => c.id === a.id),
-      1,
-    );
-    me.mana -= card.cost;
+    const { card } = spendCard();
     const unit = {
       ...card,
       slot: a.slot,
@@ -282,7 +418,7 @@ function evaluate(s, side) {
     p.board.reduce(
       (total, u) =>
         total +
-        u.atk * 1.55 +
+        u.atk * (u.frozen ? 0.95 : 1.55) +
         u.hp * 0.93 +
         (u.ward ? 2.7 : 0) +
         (u.skill === "Rebirth" && !u.reborn ? 2 : 0) +
@@ -293,7 +429,7 @@ function evaluate(s, side) {
     enemy = s.players[1 - side];
   const threatened =
     !me.board.some((u) => u.skill === "Guard") &&
-    enemy.board.reduce((n, u) => n + u.atk, 0) >= me.hp;
+    enemy.board.reduce((n, u) => n + (u.frozen ? 0 : u.atk), 0) >= me.hp;
   return value(me) - value(enemy) - (threatened ? 45 : 0);
 }
 export function chooseAI(s, difficulty = "normal", random = Math.random) {
@@ -315,7 +451,7 @@ export function chooseAI(s, difficulty = "normal", random = Math.random) {
     const next = [];
     for (const node of frontier) {
       for (const a of choices(node.state)) {
-        if (a.type === "end" || (a.type === "play" && !knownIds.has(a.id)))
+        if (a.type === "end" || (a.id !== undefined && !knownIds.has(a.id)))
           continue;
         const state = simulate(node.state, a),
           first = node.first || a;

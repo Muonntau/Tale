@@ -1,11 +1,21 @@
-import { cards } from "./cards.js";
+import { cards as entities } from "./cards.js";
+import { events } from "./events.js";
+import { allCards as cards, preset } from "./catalogue.js";
 import { rules, descriptions } from "./engine.js";
 import { sound, icon, modal, inspect, cardHTML } from "./ui.js";
 import { toggleAudio, audioEnabled } from "./audio.js";
 const $ = (s) => document.querySelector(s),
   main = $("#main"),
   realms = ["Ember", "Tide", "Thorn", "Dusk", "Dawn"];
-const preset = (r) => cards.filter((c) => c.realm === r).map((c) => c.id);
+const validDeck = (ids) =>
+  Array.isArray(ids) &&
+  ids.length === 20 &&
+  new Set(ids).size === 20 &&
+  ids.every((i) => Number.isInteger(i) && cards[i]?.id === i);
+function eventCount(deck) {
+  const count = deck.filter((id) => cards[id].skill === "Event").length;
+  return count + (count === 1 ? " event" : " events");
+}
 const initial = {
   deck: preset("Thorn"),
   wins: 0,
@@ -19,28 +29,20 @@ let save = { ...initial };
 try {
   Object.assign(save, JSON.parse(localStorage.tale1 || "{}"));
 } catch {}
+if (!validDeck(save.deck)) save.deck = initial.deck;
 const persist = () => {
   try {
     localStorage.tale1 = JSON.stringify(save);
   } catch {}
 };
 const featured = [
-  40,
-  60,
-  20,
-  0,
-  80,
-  2,
-  1,
-  45,
-  70,
-  90,
-  ...cards
-    .map((c) => c.id)
-    .filter((i) => ![40, 60, 20, 0, 80, 2, 1, 45, 70, 90].includes(i)),
+  ...new Set([40, 160, 20, 102, 80, 140, 60, 120, 2, 180, ...cards.map((c) => c.id)]),
 ];
+const types = ["All cards", "Entities", "Events"];
+const effects = [...new Set(events.map((c) => c.effect))].sort();
 let page = "Play",
   offset = 0,
+  type = "All cards",
   filter = "",
   query = "",
   skill = "",
@@ -64,7 +66,7 @@ const tile = (i) =>
   `<button class="tile" data-id="${i}" aria-label="Inspect ${cards[i].name}">${cardHTML(cards[i])}</button>`;
 function row() {
   $("#rail").innerHTML = Array.from({ length: 5 }, (_, i) =>
-    tile(featured[(offset + i) % 100]),
+    tile(featured[(offset + i) % featured.length]),
   ).join("");
 }
 function render() {
@@ -75,12 +77,45 @@ function render() {
     )
     .join("");
   if (page === "Play") {
-    main.innerHTML = `<section class="hero"><div class="embers" aria-hidden="true">${Array.from({ length: 42 }, () => `<i style="left:${Math.random() * 100}%;animation-delay:-${Math.random() * 14}s;animation-duration:${6 + Math.random() * 8}s"></i>`).join("")}</div><div class="intro"><div class="orn">✦</div><h1>Tale</h1><div class="subtitle">Nanogramic Trading Card Game</div><button class="gold fight" data-act="battle">${icon("Play")} Battle</button><button class="learn" data-act="help">${icon("Collection")} How to play</button></div></section><section class="showcase"><div class="sectionTitle"><h2>Featured Cards</h2><span></span><button data-page="Collection">View collection ${icon("next")}</button></div><div class="carousel">${btn("prev", "Previous cards", "prev")}<div id="rail"></div>${btn("next", "Next cards", "next")}</div></section>`;
+    main.innerHTML = `<section class="hero"><div class="embers" aria-hidden="true">${Array.from({ length: 42 }, () => `<i style="left:${Math.random() * 100}%;animation-delay:-${Math.random() * 14}s;animation-duration:${6 + Math.random() * 8}s"></i>`).join("")}</div><div class="intro"><div class="orn">✦</div><h1>Tale</h1><div class="subtitle">Nanogramic Trading Card Game</div><button class="gold fight" data-act="battle">${icon("Play")} Battle</button><div class="learn"><button data-act="help">${icon("Collection")} How to play</button><button data-page="Collection" data-type="Events">${icon("star")} Explore events</button></div></div></section><section class="showcase"><div class="sectionTitle"><h2>Featured Cards</h2><span></span><button data-page="Collection">View collection ${icon("next")}</button></div><div class="carousel">${btn("prev", "Previous cards", "prev")}<div id="rail"></div>${btn("next", "Next cards", "next")}</div></section>`;
     row();
     return;
   }
   const editing = page === "Decks";
-  main.innerHTML = `<section class="catalog"><div class="eyebrow">First edition · 100 entities</div><h2>${editing ? "Deck Builder" : "Card Collection"}</h2><p>${editing ? "Build a deck of 20 different entities. Select a portrait to inspect it." : "Explore every Nanogramic entity, its story and its animated battle model."}</p><div class="filters"><input type="search" aria-label="Search cards" placeholder="Search name or origin"><select aria-label="Realm" id="realm">${options(["All realms", ...realms], filter)}</select><select aria-label="Ability" id="skill">${options(["All abilities", ...Object.keys(descriptions)], skill)}</select><select aria-label="Sort" id="sort">${options(["Edition", "Name", "Mana", "Attack", "Health", "Rarity"], sort)}</select></div>${editing ? '<div id="deckbar"></div>' : ""}<div id="grid"></div></section>`;
+  main.innerHTML = `<section class="catalog">
+    <div class="eyebrow">${entities.length} entities · ${events.length} events</div>
+    <h2>${editing ? "Deck Builder" : "Card Collection"}</h2>
+    <p>${editing ? "Choose 20 different cards. Load a preset to start with a realm deck." : "Select a card to read its story, preview it in 3D and discover related cards."}</p>
+    <div class="types" role="group" aria-label="Card type">
+      ${types.map((t) => `<button data-kind="${t}" aria-pressed="${type === t}">${t}</button>`).join("")}
+      <span id="count" aria-live="polite"></span>
+    </div>
+    <div class="filters">
+      <input type="search" aria-label="Search cards" placeholder="Search name, origin or effect">
+      <select aria-label="Realm" id="realm">${options(["All realms", ...realms], filter)}</select>
+      <select aria-label="Ability" id="skill"></select>
+      <select aria-label="Sort" id="sort">${options(["Edition", "Name", "Mana", "Attack", "Health", "Rarity"], sort)}</select>
+    </div>
+    ${editing ? '<div id="deckbar"></div>' : ""}
+    <div id="grid"></div>
+  </section>`;
+  function abilities() {
+    $("#skill").innerHTML =
+      '<option value="">All abilities</option>' +
+      (type === "Events" ? "" : `<optgroup label="Entities">${options(Object.keys(descriptions), skill)}</optgroup>`) +
+      (type === "Entities" ? "" : `<optgroup label="Events">${options(effects, skill)}</optgroup>`);
+  }
+  abilities();
+  const tabs = main.querySelectorAll("[data-kind]");
+  for (const b of tabs)
+    b.onclick = () => {
+      type = b.dataset.kind;
+      for (const tab of tabs)
+        tab.setAttribute("aria-pressed", tab === b);
+      skill = "";
+      abilities();
+      grid();
+    };
   $("input").value = query;
   $("input").oninput = (e) => {
     query = e.target.value;
@@ -91,7 +126,7 @@ function render() {
     grid();
   };
   $("#skill").onchange = (e) => {
-    skill = e.target.selectedIndex ? e.target.value : "";
+    skill = e.target.value;
     grid();
   };
   $("#sort").onchange = (e) => {
@@ -102,42 +137,64 @@ function render() {
 }
 function options(list, v) {
   return list
-    .map((x) => `<option ${x === v ? "selected" : ""}>${x}</option>`)
+    .map((x) => `<option value="${x}" ${x === v ? "selected" : ""}>${x[0].toUpperCase() + x.slice(1)}</option>`)
     .join("");
 }
 let only = false;
 function grid() {
   const edit = page === "Decks";
-  if (edit)
-    $("#deckbar").innerHTML =
-      `<b>${draft.length} / 20</b><button data-act="only">${only ? "Show all" : "In deck only"}</button><select aria-label="Load preset" id="preset"><option value="">Load preset</option>${options(realms)}</select><button data-act="clear">Clear</button><button data-act="reset">Undo edits</button><button data-act="share" ${draft.length !== 20 ? "disabled" : ""}>Share deck</button><button class="gold" data-act="save" ${draft.length !== 20 ? "disabled" : ""}>Save deck</button>`;
-  if (edit)
+  if (edit) {
+    $("#deckbar").innerHTML = `
+      <span class="composition" aria-live="polite"><b>${draft.length} / 20</b><small>${eventCount(draft)}</small></span>
+      <button data-act="only" aria-pressed="${only}">${only ? "Show all" : "In deck only"}</button>
+      <select aria-label="Load preset" id="preset">
+        <option value="">Load preset</option>
+        <optgroup label="With events">${options(realms)}</optgroup>
+        <optgroup label="Entities only">${options(realms.map((r) => r + " Classic"))}</optgroup>
+      </select>
+      <button data-act="clear">Clear</button><button data-act="reset">Undo edits</button>
+      <button data-act="share" ${draft.length !== 20 ? "disabled" : ""}>Share deck</button>
+      <button class="gold" data-act="save" ${draft.length !== 20 ? "disabled" : ""}>Save deck</button>`;
     $("#preset").onchange = (e) => {
-      if (e.target.value) {
-        draft = preset(e.target.value);
-        grid();
-      }
+      if (!e.target.value) return;
+      const [realm, classic] = e.target.value.split(" ");
+      draft = classic
+        ? entities.filter((c) => c.realm === realm).map((c) => c.id)
+        : preset(realm);
+      grid();
     };
+  }
+  const term = query.trim().toLowerCase();
   const list = cards.filter(
     (c) =>
       (!edit || !only || draft.includes(c.id)) &&
       (!filter || c.realm === filter) &&
-      (!skill || c.skill === skill) &&
-      (c.name + " " + c.origin)
+      (type === "All cards" || type === (c.skill === "Event" ? "Events" : "Entities")) &&
+      (!skill || (c.effect || c.skill) === skill) &&
+      [
+        c.name,
+        c.origin,
+        c.skill,
+        c.text || descriptions[c.skill],
+        c.effect,
+        entities[c.source]?.name,
+      ]
+        .join(" ")
         .toLowerCase()
-        .includes(query.trim().toLowerCase()),
+        .includes(term),
   );
   const rank = ["Legendary", "Epic", "Rare", "Common"],
     key = { Mana: "cost", Attack: "atk", Health: "hp" }[sort];
   list.sort((a, b) =>
     key
-      ? a[key] - b[key]
+      ? (a[key] ?? Number.MAX_SAFE_INTEGER) - (b[key] ?? Number.MAX_SAFE_INTEGER)
       : sort === "Name"
         ? a.name.localeCompare(b.name)
         : sort === "Rarity"
           ? rank.indexOf(a.rarity) - rank.indexOf(b.rarity)
           : a.id - b.id,
   );
+  $("#count").textContent = list.length + (list.length === 1 ? " card" : " cards");
   $("#grid").innerHTML =
     list
       .map(
@@ -175,10 +232,11 @@ const chapters = [
 ];
 let stage = 0;
 function setup() {
-  let story = save.mode === "Chronicle",
-    ch = chapters[stage];
+  const story = save.mode === "Chronicle",
+    ch = chapters[stage],
+    activeRealm = realms.find((r) => save.deck.every((i) => cards[i].realm === r));
   const d = modal(
-    `<div class="setup"><div class="eyebrow">Single player · ${save.wins} wins · ${save.losses} losses</div><h2>Choose your battle</h2><div class="modes">${["Duel", "Chronicle"].map((m) => `<button data-mode="${m}" class="${save.mode === m ? "chosen" : ""}">${m}</button>`).join("")}</div>${story ? `<label>${save.chapter === 5 ? "Chronicle complete · Replay a chapter" : "Chapter"}<select id="stage">${chapters.map((x, i) => `<option value="${i}" ${i === stage ? "selected" : ""} ${i > save.chapter ? "disabled" : ""}>${i + 1}. ${x[1]} ${i < save.chapter ? "✓" : ""}</option>`).join("")}</select></label><p>${ch[2]}</p>` : `<label>Opponent realm<select id="enemy">${options(["Random", ...realms], save.enemy)}</select></label><label>Difficulty<select id="level">${options(["easy", "normal", "hard"], save.level)}</select></label>`}<p>Active deck · ${realms.find((r) => save.deck.every((i) => cards[i].realm === r)) || "Mixed realms"} · 20 cards</p><button class="gold fight" data-act="start">${icon("Play")} Start battle</button></div>`,
+    `<div class="setup"><div class="eyebrow">Single player · ${save.wins} wins · ${save.losses} losses</div><h2>Choose your battle</h2><div class="modes">${["Duel", "Chronicle"].map((m) => `<button data-mode="${m}" class="${save.mode === m ? "chosen" : ""}">${m}</button>`).join("")}</div>${story ? `<label>${save.chapter === 5 ? "Chronicle complete · Replay a chapter" : "Chapter"}<select id="stage">${chapters.map((x, i) => `<option value="${i}" ${i === stage ? "selected" : ""} ${i > save.chapter ? "disabled" : ""}>${i + 1}. ${x[1]} ${i < save.chapter ? "✓" : ""}</option>`).join("")}</select></label><p>${ch[2]}</p>` : `<label>Opponent realm<select id="enemy">${options(["Random", ...realms], save.enemy)}</select></label><label>Difficulty<select id="level">${options(["easy", "normal", "hard"], save.level)}</select></label>`}<p>Active deck · ${activeRealm || "Mixed realms"} · ${eventCount(save.deck)}</p><button class="gold fight" data-act="start">${icon("Play")} Start battle</button></div>`,
   );
   if (story)
     $("#stage").onchange = (e) => {
@@ -241,6 +299,7 @@ document.addEventListener("click", async (e) => {
   if (act !== "sound") sound("click");
   if (p) {
     page = p;
+    type = b.dataset.type || "All cards";
     filter = skill = query = "";
     only = false;
     render();
@@ -251,6 +310,7 @@ document.addEventListener("click", async (e) => {
     let i = +toggle;
     draft = draft.includes(i) ? draft.filter((x) => x !== i) : [...draft, i];
     grid();
+    $(`[data-toggle="${i}"]`)?.focus({ preventScroll: true });
   }
   if (mode) {
     save.mode = mode;
@@ -260,7 +320,7 @@ document.addEventListener("click", async (e) => {
   switch (act) {
     case "help":
       modal(
-        '<div class="guide"><div class="eyebrow">Tale · Rulebook</div><h2>How to play</h2><p>Choose Battle for a quick duel or a five-chapter Chronicle. All 100 cards are ready to use. Start with Thorn or build a deck in Decks.</p><p>The blue gem shows mana cost. The lower corners show attack and health. Select a card and an open slot to summon it. Select a ready entity and then an enemy to attack.</p><h3>Battle rules</h3><p>' +
+        '<div class="guide"><div class="eyebrow">Tale · Rulebook</div><h2>How to play</h2><p>Choose Battle for a quick duel or a five-chapter Chronicle. All cards are available immediately. Try Thorn or build your own deck.</p><p>The blue gem shows mana cost. Entities show attack and health in the lower corners. Select an entity and an open slot to summon it. Events have a star and describe their one-time effect. Select one, then choose a highlighted target or confirm the cast. Select a ready entity and then an enemy to attack.</p><h3>Battle rules</h3><p>' +
           rules.replaceAll("\n\n", "</p><p>") +
           "</p><h3>Abilities</h3>" +
           Object.entries(descriptions)
@@ -280,7 +340,7 @@ document.addEventListener("click", async (e) => {
       break;
     case "prev":
     case "next":
-      offset = (offset + (act === "next" ? 1 : 99)) % 100;
+      offset = (offset + (act === "next" ? 1 : featured.length - 1)) % featured.length;
       row();
       break;
     case "only":
@@ -334,9 +394,9 @@ document.addEventListener("click", async (e) => {
 tools();
 render();
 
-if (/^#deck=\d{1,2}(-\d{1,2}){19}$/.test(location.hash)) {
+if (/^#deck=\d{1,3}(-\d{1,3}){19}$/.test(location.hash)) {
   const incoming = location.hash.slice(6).split("-").map(Number);
-  if (new Set(incoming).size === 20) {
+  if (validDeck(incoming)) {
     draft = incoming;
     page = "Decks";
     only = true;

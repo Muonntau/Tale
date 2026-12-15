@@ -1,9 +1,10 @@
-// Tale miniatures. Each articulated part is baked to a single vertex-painted
-// mesh. This keeps even the feathered, many-headed forms cheap to animate.
+// Tale miniatures. Curved surfaces are tessellated once when the figure enters
+// play. Bake the paint and normals in joint space to keep draw calls low.
 import * as T from './three.js';
 const V = (x, y, z) => new T.Vector3(x, y, z),
   sides = [-1, 1],
-  PI = Math.PI;
+  PI = Math.PI,
+  TAU = 2 * PI;
 const gold = 0xffbd52,
   light = 0xffe6a0,
   dark = 0x19142a,
@@ -15,25 +16,48 @@ const palettes = {
   Dusk: [0x472866, 0x9d62c0, 0xff8de0],
   Dawn: [0xb87529, 0xffddb3, 0xfff184],
 };
+// A parametric surface with an optional welded seam. The latter keeps normal
+// interpolation continuous around fabric folds, horns, locks of hair, etc.
+function surface(columns, rows, point, wrap = true) {
+  const positions = [], indices = [], width = wrap ? columns : columns + 1;
+  for (let j = 0; j <= rows; j++) {
+    for (let i = 0; i < width; i++) {
+      positions.push(...point(i / columns, j / rows, i, j));
+      if (j && i < columns) {
+        const a = width * j + i, b = width * j + (i + 1) % width;
+        indices.push(a - width, b - width, a, a, b - width, b);
+      }
+    }
+  }
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', new T.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
 const primitives = {
-  ball: new T.IcosahedronGeometry(1, 1),
+  orbs: [10, 16, 24, 36].map(n => new T.SphereGeometry(1, n, Math.round(n * 0.7))),
   gem: new T.OctahedronGeometry(1),
-  rock: new T.IcosahedronGeometry(1),
-  box: new T.BoxGeometry().toNonIndexed(),
+  rock: new T.IcosahedronGeometry(1, 2),
+  box: new T.BoxGeometry(),
+  // The raised spine, rolled edges and curling tip make overlapping feathers
+  // legible even when the wing is viewed edge-on.
+  plume: surface(16, 16, (u, v) => {
+    const a = TAU * u, w = Math.sin(PI * (0.005 + v * 0.99)) ** 0.64 * (1.18 - v * 0.45);
+    return [Math.sin(a) * w, 2 * v - 1, Math.cos(a) * w * (1 - 0.5 * Math.abs(Math.sin(a))) - v * v];
+  }),
 };
 export function model(card) {
   const { id, name, shape: s } = card,
     root = new T.Group(),
     anims = [],
     parts = new Map();
-  const matte = new T.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.74,
-    metalness: 0.12,
-    side: T.DoubleSide,
-    flatShading: true,
-  });
-  const shine = new T.MeshBasicMaterial({ vertexColors: true, side: T.DoubleSide });
+  const paint = { vertexColors: true, side: T.DoubleSide };
+  const materials = [
+    new T.MeshStandardMaterial({ ...paint, roughness: 0.63, metalness: 0.05 }),
+    new T.MeshBasicMaterial(paint),
+    new T.MeshStandardMaterial({ ...paint, roughness: 0.31, metalness: 0.42 }),
+  ];
   let [base, accent, glow] = palettes[card.realm] || palettes.Dawn;
   let skin = [0xc98259, 0xffc58b, 0x9b5941, 0xedab77][id % 4],
     hair = [0x39202a, 0xdd792c, 0xffcd61, 0x542c1d, 0x211930][id % 5];
@@ -44,66 +68,90 @@ export function model(card) {
     if (motion) anims.push((t, h) => motion(g, t, h));
     return g;
   }
+  // Fixed details share their animated parent's batch, including the eyes,
+  // fringe and wing markings. No extra meshes are needed for their pivots.
+  function fixed(parent, x, y, z, yaw, roll = 0, scale = 1) {
+    return {
+      parent,
+      origin: V(x, y, z),
+      rotation: new T.Quaternion().setFromEuler(new T.Euler(0, yaw, roll)),
+      scale,
+    };
+  }
   function bake(g, geo, c, x = 0, y = 0, z = 0, sx = 1, sy = 1, sz = 1, rx = 0, ry = 0, rz = 0) {
+    const rotation = new T.Quaternion().setFromEuler(new T.Euler(rx, ry, rz));
+    if (!g.isGroup) {
+      const offset = V(x, y, z).multiplyScalar(g.scale).applyQuaternion(g.rotation).add(g.origin);
+      x = offset.x;
+      y = offset.y;
+      z = offset.z;
+      sx *= g.scale;
+      sy *= g.scale;
+      sz *= g.scale;
+      rotation.premultiply(g.rotation);
+      g = g.parent;
+    }
     if (!parts.has(g))
-      parts.set(g, [
-        { v: [], c: [] },
-        { v: [], c: [] },
-      ]);
-    const out = parts.get(g)[+(c === glow)],
+      parts.set(g, materials.map(() => ({ v: [], c: [], n: [], idx: [] })));
+    const finish = c === glow ? 1 : c === gold || c === light || c === 0x8a9baa ? 2 : 0,
+      out = parts.get(g)[finish],
       col = new T.Color(c),
-      p = geo.attributes.position,
-      pt = V(),
-      r = new T.Euler(rx, ry, rz);
-    for (let i = 0; i < (geo.index?.count || p.count); i++) {
-      pt.fromBufferAttribute(p, geo.index ? geo.index.getX(i) : i);
-      pt.set(pt.x * sx, pt.y * sy, pt.z * sz).applyEuler(r);
+      { position, normal } = geo.attributes,
+      offset = out.v.length / 3,
+      pt = V(), dir = V();
+    for (let i = 0; i < position.count; i++) {
+      pt.fromBufferAttribute(position, i);
+      pt.set(pt.x * sx, pt.y * sy, pt.z * sz).applyQuaternion(rotation);
       out.v.push(pt.x + x, pt.y + y, pt.z + z);
-      const shade = 0.88 + 0.12 * Math.sin(Math.floor(i / 3) * 73.73);
-      out.c.push(col.r * shade, col.g * shade, col.b * shade);
+      dir.fromBufferAttribute(normal, i);
+      // Inverse transpose for non-uniformly scaled curved surfaces.
+      dir.set(dir.x / sx, dir.y / sy, dir.z / sz).normalize().applyQuaternion(rotation);
+      out.n.push(dir.x, dir.y, dir.z);
+      const shade = 0.89 + 0.17 * dir.y + 0.055 * dir.z;
+      out.c.push(col.r * shade, col.g * shade, col.b * (shade + 0.07 * (1 - dir.y)));
+    }
+    if (geo.index) {
+      for (const index of geo.index.array) out.idx.push(offset + index);
+    } else {
+      for (let i = 0; i < position.count; i++) out.idx.push(offset + i);
     }
   }
-  const ball = (g, ...a) => bake(g, primitives.ball, ...a),
-    gem = (g, ...a) => bake(g, primitives.gem, ...a),
+  function ball(g, c, x, y, z, sx, sy, sz, ...angles) {
+    const r = Math.max(sx, sy, sz);
+    bake(g, primitives.orbs[r < 0.045 ? 0 : r < 0.095 ? 1 : r < 0.21 ? 2 : 3],
+      c, x, y, z, sx, sy, sz, ...angles);
+  }
+  const gem = (g, ...a) => bake(g, primitives.gem, ...a),
+    plume = (g, ...a) => bake(g, primitives.plume, ...a),
     rock = (g, ...a) => bake(g, primitives.rock, ...a),
     box = (g, ...a) => bake(g, primitives.box, ...a);
   function cone(g, c, x, y, z, b, t, h, n = 10, rx = 0, ry = 0, rz = 0) {
-    bake(g, new T.CylinderGeometry(t, b, h, n), c, x, y, z, 1, 1, 1, rx, ry, rz);
+    bake(g, new T.CylinderGeometry(t, b, h, n * 3), c, x, y, z, 1, 1, 1, rx, ry, rz);
   }
   function ring(g, c, x, y, z, r, t, rx = 0, ry = 0, rz = 0) {
-    bake(g, new T.TorusGeometry(r, t, 5, 24), c, x, y, z, 1, 1, 1, rx, ry, rz);
+    bake(g, new T.TorusGeometry(r, t, 10, r > 0.18 ? 48 : 28), c, x, y, z, 1, 1, 1, rx, ry, rz);
   }
-  // A tapered, faceted sweep through a series of [x,y,z,radius] knots.
-  function sweep(g, c, pts, n = 7) {
-    const vs = [],
-      idx = [];
-    let u;
-    for (let i = 0; i < pts.length; i++) {
-      const p = V(...pts[i]),
-        d = V(...pts[Math.min(i + 1, pts.length - 1)])
-          .sub(V(...pts[Math.max(i - 1, 0)]))
-          .normalize();
-      if (!u) u = Math.abs(d.z) > 0.9 ? V(1, 0, 0) : V(0, 0, 1);
-      const v = d.clone().cross(u).normalize();
-      u = v.clone().cross(d).normalize();
-      for (let j = 0; j < n; j++) {
-        const a = (j * 2 * PI) / n,
-          r = pts[i][3],
-          q = p
-            .clone()
-            .addScaledVector(u, r * Math.cos(a))
-            .addScaledVector(v, r * Math.sin(a));
-        vs.push(q.x, q.y, q.z);
-        if (i) {
-          let k = i * n + j,
-            l = i * n + ((j + 1) % n);
-          idx.push(k - n, l - n, k, k, l - n, l);
-        }
+  // Transport a local frame along a spline. Vary the radius at each knot to
+  // carve tapered silhouettes without the pipe kinking at a bend.
+  function sweep(g, c, pts, n = 14) {
+    const last = pts.length - 1,
+      steps = last * (last === 1 ? 1 : last > 8 ? 3 : 6),
+      knots = pts.map(p => V(...p)),
+      spine = last === 1 ? knots : new T.CatmullRomCurve3(knots).getPoints(steps);
+    let u, v, radius;
+    const geo = surface(n, steps, (a, t, i, j) => {
+      if (!i) {
+        const d = spine[Math.min(steps, j + 1)].clone().sub(spine[Math.max(0, j - 1)]).normalize();
+        if (!u || Math.abs(d.dot(u)) > 0.999) u = Math.abs(d.z) > 0.9 ? V(1, 0, 0) : V(0, 0, 1);
+        v = d.clone().cross(u).normalize();
+        u = v.clone().cross(d).normalize();
+        const k = Math.min(last - 1, Math.floor(t * last));
+        radius = T.MathUtils.lerp(pts[k][3], pts[k + 1][3], t * last - k);
       }
-    }
-    const geo = new T.BufferGeometry();
-    geo.setAttribute('position', new T.Float32BufferAttribute(vs, 3));
-    geo.setIndex(idx);
+      return spine[j].clone()
+        .addScaledVector(u, radius * Math.cos(TAU * a))
+        .addScaledVector(v, radius * Math.sin(TAU * a)).toArray();
+    });
     bake(g, geo, c);
   }
   function fang(g, c, x, y, z, dx, dy, dz, r) {
@@ -113,23 +161,22 @@ export function model(card) {
     ]);
   }
   function eyes(g, x, y, z, k = 1, monster = false) {
-    for (let d of sides) {
-      ball(g, dark, d * x, y, z, 0.066 * k, 0.057 * k, 0.035 * k, 0, 0, d * 0.24);
-      ball(g, monster ? glow : ivory, d * x, y, z + 0.016 * k, 0.05 * k, 0.034 * k, 0.025 * k, 0, 0, d * 0.24);
-      if (!monster) ball(g, dark, d * x, y, z + 0.037 * k, 0.021 * k, 0.032 * k, 0.015 * k);
-      box(
-        g,
-        monster ? base : hair,
-        d * x,
-        y + 0.052 * k,
-        z + 0.022 * k,
-        0.14 * k,
-        0.033 * k,
-        0.032 * k,
-        0,
-        0,
-        d * 0.28,
-      );
+    const gentle = is(1, 4, 6, 21, 22, 30, 31, 40, 45, 46, 48, 50, 51, 53, 56, 57, 81, 86, 87, 88, 91, 98);
+    for (const d of sides) {
+      const eye = fixed(g, d * x, y, z, d * 0.32, 0, k);
+      const tilt = d * (gentle ? 0.03 : 0.24);
+      ball(eye, dark, 0, 0, 0, 0.073, gentle ? 0.064 : 0.055, 0.045, 0, 0, tilt);
+      ball(eye, monster ? glow : ivory, 0, -0.002, 0.014, 0.064, gentle ? 0.054 : 0.042, 0.039, 0, 0, tilt);
+      if (!monster) ball(eye, accent, -d * 0.009, 0, 0.038, 0.041, 0.05, 0.022);
+      ball(eye, dark, -d * 0.01, 0.004, 0.052, monster ? 0.013 : 0.028, 0.037, 0.012);
+      ball(eye, ivory, -d * 0.01 - 0.012, 0.019, 0.064, 0.01, 0.011, 0.006);
+      const brow = monster ? base : hair;
+      sweep(eye, brow, [
+        [-d * 0.065, gentle ? 0.073 : 0.04, 0.026, 0.009],
+        [0, gentle ? 0.089 : 0.065, 0.029, 0.018],
+        [d * 0.054, gentle ? 0.084 : 0.078, 0.012, 0.012],
+        [d * 0.083, gentle ? 0.065 : 0.09, -0.003, 0.002],
+      ], 9);
     }
   }
   function crown(g, y, r) {
@@ -155,14 +202,24 @@ export function model(card) {
   function wings(g, y, z, type, k = 1) {
     for (let d of sides) {
       const w = joint(g, d * 0.15, y, z, (a, t, h) => {
-        a.rotation.z = d * (0.14 * Math.sin(2 * t) + h * 0.38);
+        a.rotation.z = d * (0.14 * Math.sin(2 * t) + 0.57 * prepare - 0.58 * h + 0.31 * recover);
         a.rotation.y = d * (0.19 + 0.17 * Math.cos(t * 2) + h * 0.55);
       });
       w.scale.set(d * k, k, k);
       if (type === 'fairy') {
-        for (let j of sides) {
-          ball(w, accent, 0.41, j * 0.24, -0.12, 0.5, 0.17, 0.048, 0, 0, j * 0.68);
-          gem(w, glow, 0.54, j * 0.34, -0.07, 0.31, 0.072, 0.019, 0, 0, j * 0.68);
+        for (const j of sides) {
+          const panel = fixed(w, 0.42, j * 0.24, -0.12, 0, j * 0.68);
+          ball(panel, accent, 0, 0, 0, 0.50, 0.174, 0.054);
+          for (const d of sides) {
+            sweep(panel, gold, [
+              [-0.49, 0, 0, 0.01], [-0.29, 0.14 * d, 0, 0.012],
+              [0.084, 0.17 * d, 0, 0.01], [0.41, 0.101 * d, 0, 0.009],
+              [0.5, 0, 0, 0.004],
+            ], 8);
+            plume(panel, glow, 0.054, 0.065 * d, 0.051, 0.038, 0.261, 0.014, 0, 0, -PI / 2 + d * 0.191);
+          }
+          for (let i = -2; i <= 2; i++)
+            ball(panel, light, 0.38 - 0.028 * i ** 2, 0.057 * i, 0.035, 0.022, 0.021, 0.012);
         }
       } else if (type === 'bat') {
         sweep(w, base, [
@@ -171,50 +228,62 @@ export function model(card) {
           [0.76, 0.69, 0, 0.054],
           [1, 0.37, 0, 0.007],
         ]);
-        for (let j = 0; j < 4; j++) {
-          const x = 0.24 + j * 0.22;
-          gem(w, accent, x, 0.16 + j * 0.078, 0, 0.21, 0.42, 0.058, 0, 0, 0.25);
-          fang(w, base, x, 0.55 + j * 0.03, 0.04, 0.09, -0.69, 0, 0.04);
+        const web = (u, v) => {
+          const scallop = Math.sin(PI * u * 4) ** 2;
+          return [
+            0.751 * u + (0.105 + u * 0.165) * v,
+            (0.694 * u + Math.sin(u * PI) * 0.08) * (1 - v)
+              + v * (-0.26 + u * 0.19 + 0.159 * scallop),
+            0.029 * v - 0.108 * Math.sin(v * PI) * scallop,
+          ];
+        };
+        bake(w, surface(48, 16, web, false), accent);
+        for (let i = 0; i <= 4; i++) {
+          sweep(w, base, [[...web(i / 4, 0), 0.049], [...web(i / 4, 1), 0.008]]);
+          const [x, h, z] = web(i / 4, 1);
+          fang(w, ivory, x, h + 0.044, z, 0.026, -0.106, 0, 0.023);
         }
+        fang(w, ivory, 0.756, 0.678, 0, 0.17, 0.14, -0.03, 0.047);
       } else {
         ball(w, base, 0.35, 0.2, 0, 0.39, 0.21, 0.13, 0, 0, 0.48);
-        for (let j = 0; j < 7; j++)
-          gem(
-            w,
-            j % 2 ? accent : type === 'angel' ? ivory : base,
-            0.34 + 0.061 * j,
-            -0.18 + 0.126 * j,
-            -0.04,
-            0.51,
-            0.105,
-            0.081,
-            0,
-            0,
-            -0.65 + j * 0.22,
-          );
+        for (let j = 0; j < 9; j++) {
+          const angle = -0.66 + j * 0.182, x = 0.31 + 0.059 * j, h = -0.136 + 0.097 * j;
+          plume(w, j % 2 ? accent : type === 'angel' ? ivory : base,
+            x, h, -0.061, 0.102, 0.511, 0.065, 0, 0, angle - PI / 2);
+          plume(w, type === 'angel' ? light : accent,
+            x, h, -0.01, 0.008, 0.441, 0.008, 0, 0, angle - PI / 2);
+        }
+        for (let j = 0; j < 7; j++) {
+          plume(w, j % 2 ? light : accent, 0.224 + 0.062 * j, 0.013 + j * 0.067, 0.074,
+            0.077, 0.27, 0.061, 0, 0, j * 0.206 - 0.495 - PI / 2);
+        }
         for (let j = 0; j < 5; j++)
-          gem(
-            w,
-            j % 2 ? light : accent,
-            0.22 + 0.07 * j,
-            0.045 + j * 0.073,
-            0.079,
-            0.25,
-            0.085,
-            0.065,
-            0,
-            0,
-            j * 0.21 - 0.29,
-          );
+          plume(w, type === 'angel' ? ivory : base, 0.18 + j * 0.063, 0.16 + j * 0.064, 0.121,
+            0.073, 0.155, 0.045, 0, 0, j * 0.204 - PI / 2);
       }
     }
   }
-  const body = joint(root, 0, 0, 0, (g, t, h) => {
-    g.position.y = 0.021 * Math.sin(t * 2.8) + 0.08 * h;
-    g.rotation.x = 0.028 * Math.sin(2 * t) + 0.21 * h;
-    g.rotation.y = 0.032 * Math.cos(t * 1.3) - 0.22 * h;
-  });
   const is = (...ids) => ids.includes(id);
+  // Each movement has an anticipation, a short impact pose and a separate
+  // recovery. Keep the action centered on the VFX impact at half progress.
+  const dive = is(2, 9, 19, 39, 65, 67, 83, 87, 93, 94),
+    pounce = is(4, 7, 10, 13, 14, 26, 44, 48, 53, 60, 63, 69, 73, 76, 89, 91),
+    surge = is(21, 23, 28, 30, 32, 34, 36, 58),
+    overhead = is(5, 12, 15, 16, 59, 75),
+    sweepStrike = is(0, 1, 8, 18, 29, 37, 52, 54, 63, 71, 82, 90, 92, 97, 99),
+    whirl = is(0, 14, 46, 47, 78),
+    arc = 0.14 + 0.013 * (id % 7);
+  let prepare = 0, recover = 0, spin = 0;
+  const body = joint(root, 0, 0, 0, (g, t, h) => {
+    const lift = dive ? 0.29 : pounce ? 0.18 : surge ? 0.11 : 0.062;
+    g.position.y = 0.021 * Math.sin(t * 2.8) + h * lift + prepare * (dive ? 0.16 : -0.033);
+    g.position.z = h * (pounce || surge ? 0.173 : 0.071) - prepare * 0.082;
+    g.rotation.x = 0.028 * Math.sin(2 * t) + h * (dive ? 0.43 : overhead ? 0.35 : arc)
+      - prepare * (overhead || pounce ? 0.27 : 0.13);
+    g.rotation.y = 0.032 * Math.cos(t * 1.3) + spin
+      + (sweepStrike ? 0.63 * prepare - 0.77 * h : arc * (prepare - h));
+    g.rotation.z = (dive || surge ? 0.36 : -0.076) * (prepare - recover);
+  });
   const colors = {
     3: [0x653166, 0xee5722, 0x281b3e],
     8: [0x87532d, 0xb69951, 0x25181b],
@@ -339,6 +408,17 @@ export function model(card) {
     ball(g, base, 0, 0, 0, 0.32, 0.29, 0.3);
     if (reptile) {
       horns(g, 0.18, 0.12, 0, accent, 0.82);
+      for (const d of sides) {
+        ball(g, dark, d * 0.075, -0.033, 0.541, 0.023, 0.011, 0.024, 0.59, 0, d * 0.18);
+        for (let i = 0; i < 3; i++)
+          plume(g, accent, d * (0.117 + 0.057 * i), 0.153 - 0.023 * i, 0.218 - 0.028 * i,
+            0.032, 0.082, 0.031, -0.428, 0, -1.17 * d);
+      }
+      for (let j = 0; j < 5; j++) {
+        const a = j * 0.43;
+        plume(g, accent, 0, Math.cos(a) * 0.291, -0.295 * Math.sin(a), 0.064, 0.131, 0.052, -a - 0.413);
+      }
+
       for (let d of sides)
         for (let i = 0; i < 3; i++) fang(g, accent, d * 0.21, 0.07 * i, 0, d * 0.23, 0.11, -0.19, 0.077);
       for (let d of sides)
@@ -353,19 +433,43 @@ export function model(card) {
           ball(g, accent, d * 0.265, 0.16, 0.05, 0.064, 0.072, 0.018);
         } else if (type !== 'seal') {
           cone(g, base, d * 0.21, 0.17 + len * 0.36, 0, 0.13, 0.004, len + 0.1, 6, 0, 0, -d * 0.27);
-          gem(g, accent, d * 0.21, 0.19 + len * 0.24, 0.077, 0.055, len * 0.47, 0.018, 0, 0, -d * 0.27);
+          plume(g, accent, d * 0.214, 0.19 + len * 0.295, 0.076, 0.051, len * 0.46, 0.023, -0.27, 0, -d * 0.27);
         }
-        if (!equine && type !== 'seal') fang(g, base, d * 0.18, -0.03, 0, d * 0.22, -0.18, -0.045, 0.15);
+        if (!equine && type !== 'seal') {
+          for (let i = 0; i < 3; i++)
+            plume(g, i === 1 ? accent : base, d * (0.215 + i * 0.032),
+              -0.139 + i * 0.051, 0.094, 0.067, 0.142, 0.064, 0, 0, -d * (2.71 - i * 0.41));
+        }
       }
     }
     if (equine) {
       ball(g, base, 0, -0.075, 0.245, 0.174, 0.188, 0.219, 0.4);
       for (let d of sides) ball(g, dark, d * 0.084, -0.172, 0.585, 0.023, 0.028, 0.014);
     }
-    if (equine)
+    if (equine) {
       for (let i = 0; i < 6; i++)
-        gem(g, accent, 0, 0.27 - 0.092 * i, -0.1 - i * 0.046, 0.105, 0.24, 0.16, -0.43);
-    if (type === 'unicorn') cone(g, gold, 0, 0.42, 0.13, 0.085, 0, 0.52, 9, 0.32);
+        sweep(g, accent, [
+          [0, 0.226 - 0.067 * i, -0.081 - 0.056 * i, 0.081],
+          [-0.023, 0.356 - 0.088 * i, -0.182 - 0.051 * i, 0.099],
+          [0.019, 0.339 - 0.083 * i, -0.324 - 0.051 * i, 0.071],
+          [0.006, 0.238 - 0.094 * i, -0.491 - 0.046 * i, 0.005],
+        ]);
+      for (const d of sides) {
+        sweep(g, accent, [
+          [0, 0.207, -0.096, 0.084], [0.051 * d, 0.299, 0.031, 0.099],
+          [0.069 * d, 0.233, 0.163, 0.068], [0.166 * d, 0.172, 0.225, 0.004],
+        ]);
+      }
+    }
+    if (type === 'unicorn') {
+      cone(g, gold, 0, 0.42, 0.13, 0.085, 0, 0.52, 9, 0.32);
+      const helix = Array.from({ length: 55 }, (_, i) => {
+        const a = 0.476 * i, t = i / 54, r = 0.067 * (1 - t);
+        return [r * Math.sin(a), 0.261 + t * 0.393, 0.076 + t * 0.133 + r * Math.cos(a),
+          0.011 * (1 - t) + 0.003];
+      });
+      sweep(g, light, helix, 8);
+    }
     if (type === 'deer') antlers(g);
     if (['bull', 'lion'].includes(type) && !is(18, 77)) horns(g, 0.16, 0.12, 0);
     const l = cat || type === 'monkey' ? 0.12 : equine || reptile ? 0.26 : 0.174;
@@ -380,8 +484,15 @@ export function model(card) {
       l,
       equine ? 0.34 : 0,
     );
-    if (!reptile && !equine) rock(g, dark, 0, equine ? -0.175 : -0.035, 0.24 + l * 1.27, 0.081, 0.049, 0.039);
-    eyes(g, 0.132, 0.057, 0.247, 0.92, !is(1, 4, 53));
+    if (!reptile && !equine) {
+      ball(g, dark, 0, -0.033, 0.24 + l * 1.27, 0.081, 0.049, 0.039);
+      for (const d of sides)
+        sweep(g, dark, [
+          [0, -0.057, 0.24 + l * 1.31, 0.007], [d * 0.035, -0.111, 0.231 + l * 1.32, 0.008],
+          [d * 0.093, -0.104, 0.221 + l * 1.21, 0.003],
+        ], 7);
+    }
+    eyes(g, 0.132, 0.057, 0.258, 0.92, !is(1, 4, 48, 53, 83, 91));
     if (is(60, 69, 89, 15)) for (let d of sides) fang(g, ivory, d * 0.091, -0.146, 0.4, 0, 0.125, 0, 0.041);
   }
   function beast(g, type) {
@@ -389,19 +500,38 @@ export function model(card) {
       h = long ? 0.47 : 0.56;
     ball(g, base, 0, h, 0, 0.31, 0.343, 0.62);
     ball(g, accent, 0, h, 0.35, 0.28, 0.31, 0.24);
+    for (let j = 0; j < 2; j++)
+      for (let i = -2; i <= 2; i++) {
+        const x = 0.078 * i, y = h + 0.054 - 0.119 * j - 0.021 * Math.abs(i);
+        plume(g, long && j ? base : accent, x, y, 0.571 - x * x * 1.7,
+          0.065, 0.158, 0.05, PI + 0.228, 0, i * 0.18);
+      }
+
     for (let d of sides)
       for (let f of sides) {
         if (id === 34 && f < 0) continue;
         let x = d * 0.19,
           z = f * 0.38 + d * 0.055;
-        sweep(g, base, [
-          [x, h, z, 0.142],
-          [x, 0.28, z - 0.083, 0.096],
-          [x, 0.083, z, 0.071],
+        const leg = joint(g, x, h, z, (p, t, strike) => {
+          p.rotation.x = -f * (0.09 * prepare + (0.77 - 0.16 * d) * strike) + d * 0.19 * recover;
+          p.rotation.z = d * 0.21 * strike;
+        });
+        sweep(leg, base, [
+          [0, 0, 0, 0.12],
+          [0, 0.32 - h, -0.084, 0.105],
+          [0, 0.083 - h, 0, 0.073],
         ]);
-        ball(g, accent, x, 0.081, z + 0.037, 0.106, 0.088, 0.15);
-        if (!is(48, 53, 83, 91))
-          for (let j = -1; j <= 1; j++) fang(g, ivory, x + j * 0.047, 0.067, z + 0.131, 0, -0.032, 0.081, 0.02);
+        ball(leg, base, 0, -0.075, -0.03, 0.153, 0.192, 0.164);
+        ball(leg, accent, 0, 0.081 - h, 0.037, 0.106, 0.088, 0.15);
+        if (is(26, 34, 48, 53, 63, 73, 83, 91)) {
+          ring(leg, gold, 0, 0.125 - h, 0.016, 0.097, 0.013, PI / 2);
+          cone(leg, dark, 0, 0.042 - h, 0.051, 0.119, 0.103, 0.081);
+        } else {
+          for (let j = -1; j <= 1; j++) {
+            ball(leg, accent, j * 0.063, 0.062 - h, 0.139, 0.049, 0.056, 0.072);
+            fang(leg, ivory, j * 0.063, 0.067 - h, 0.182, 0, -0.032, 0.081, 0.02);
+          }
+        }
       }
     const count = is(14) ? 9 : 1;
     for (let i = 0; i < count; i++) {
@@ -459,7 +589,8 @@ export function model(card) {
         [x, y, z, 0.15],
       ]);
       let head = joint(g, x, y, z, (p, t, h) => {
-        p.rotation.x = 0.08 * Math.sin(t * 2 + i) - 0.24 * h;
+        p.rotation.x = 0.08 * Math.sin(t * 2 + i) - 0.31 * prepare + (long ? -0.19 : 0.22) * h;
+        p.position.z = z + (0.141 - 0.031 * Math.abs(d)) * h;
         p.rotation.y = d * 0.39 + 0.085 * Math.cos(t + i);
       });
       if (id === 94) birdHead(head);
@@ -471,7 +602,14 @@ export function model(card) {
   }
   function birdHead(g) {
     ball(g, is(94, 96) ? ivory : base, 0, 0, 0, 0.27, 0.265, 0.26);
-    gem(g, gold, 0, -0.039, 0.286, 0.128, 0.09, 0.22, 0.14);
+    sweep(g, gold, [
+      [0, -0.04, 0.209, 0.112], [0, -0.034, 0.341, 0.079],
+      [0, -0.068, 0.428, 0.042], [0, -0.136, 0.448, 0.003],
+    ], 20);
+    for (const d of sides)
+      for (let i = 0; i < 3; i++)
+        plume(g, is(94, 96) ? ivory : accent, d * (0.16 + 0.038 * i), -0.14 + 0.048 * i, 0.09,
+          0.072, 0.124, 0.042, 0, 0, d * (PI - 0.38 - 0.17 * i));
     eyes(g, 0.113, 0.044, 0.22, 0.88, true);
     if (is(2, 19))
       for (let j = -1; j <= 1; j++) fang(g, accent, j * 0.073, 0.16, 0, j * 0.15, 0.28, -0.23, 0.089);
@@ -484,20 +622,15 @@ export function model(card) {
       [0, 0.66, 0.21, 0.165],
       [0, y, 0.37, 0.13],
     ]);
-    birdHead(joint(g, 0, y, 0.37, (p, t, h) => (p.rotation.x = 0.12 * Math.sin(t * 2) - 0.41 * h)));
-    for (let i = -3; i <= 3; i++)
-      gem(
-        g,
-        i % 2 ? accent : base,
-        i * 0.085,
-        0.45,
-        -0.49,
-        0.09,
-        is(2, 19) ? 0.62 : 0.36,
-        0.09,
-        1.08,
-        i * 0.17,
-      );
+    birdHead(joint(g, 0, y, 0.37, (p, t, h) => (p.rotation.x = 0.12 * Math.sin(t * 2) + 0.34 * h - 0.37 * prepare)));
+    for (let i = -3; i <= 3; i++) {
+      plume(g, i % 2 ? accent : base, i * 0.085, 0.45, -0.49,
+        0.105, is(2, 19) ? 0.62 : 0.36, 0.092, -2.061, -i * 0.17);
+    }
+    for (let j = 0; j < 3; j++)
+      for (let i = -2; i <= 2; i++)
+        plume(g, j === 1 ? accent : base, i * 0.073, 0.649 - 0.09 * j,
+          0.383 - i * i * 0.016 - 0.014 * j, 0.071, 0.129, 0.05, PI + 0.14 * j, 0, i * 0.14);
     for (let d of sides) {
       cone(g, gold, d * 0.1, 0.22, 0, 0.035, 0.055, 0.38);
       for (let i = -1; i <= 1; i++) fang(g, gold, d * 0.1, 0.05, 0, i * 0.08, -0.028, 0.18, 0.036);
@@ -514,31 +647,49 @@ export function model(card) {
   function humanHead(g) {
     const long = ['queen', 'witch', 'mermaid', 'fairy', 'maiden', 'ghost'].includes(s) || is(49, 90, 77),
       helm = s === 'knight' || is(84, 5);
-    ball(g, skin, 0, 0, 0, 0.291, 0.304, 0.27);
-    eyes(g, 0.112, 0.003, 0.245, 1, is(3, 16, 62, 66, 74, 79, 75));
-    gem(g, skin, 0, -0.061, 0.266, 0.039, 0.056, 0.043);
-    box(g, dark, 0, -0.129, 0.244, 0.084, is(62, 74) ? 0.081 : 0.015, 0.013);
+    // A narrow chin and full cheeks below a round brow.
+    bake(g, surface(48, 32, (u, v) => {
+      const a = TAU * u, lat = PI * (v - 0.5) * 0.997, y = Math.sin(lat),
+        radius = Math.cos(lat), jaw = 1 - 0.23 * Math.min(0, y) ** 2;
+      return [0.297 * Math.sin(a) * radius * jaw, 0.302 * y,
+        0.272 * Math.cos(a) * radius + 0.073 * Math.min(0, y) ** 2];
+    }), skin);
+    const spectral = is(3, 16, 62, 66, 74, 79, 75);
+    eyes(g, 0.112, -0.002, 0.244, 1, spectral);
+    ball(g, skin, 0, -0.062, 0.266, 0.032, 0.031, 0.03);
+    if (is(62, 74)) ball(g, dark, 0, -0.139, 0.251, 0.045, 0.052, 0.015);
+    else {
+      const corner = is(6, 40, 45, 46, 47, 50, 51, 56, 57, 81, 85, 88) ? -0.112 : -0.14;
+      sweep(g, 0x53232a, [
+        [-0.061, corner, 0.245, 0.003], [-0.029, -0.132, 0.256, 0.008],
+        [0.024, -0.132, 0.256, 0.009], [0.061, corner + 0.005, 0.245, 0.002],
+      ], 9);
+    }
+    for (const d of sides) {
+      ball(g, skin, 0.283 * d, -0.034, -0.003, 0.048, 0.072, 0.052);
+      if (long || is(85, 86)) {
+        ring(g, gold, 0.303 * d, -0.123, 0.017, 0.039, 0.009);
+        gem(g, glow, 0.303 * d, -0.178, 0.017, 0.019, 0.031, 0.019);
+      }
+    }
     if (is(66, 79)) {
       for (let d of sides) if (id === 66 || d === 1) ball(g, dark, d * 0.113, 0, 0.241, 0.079, 0.085, 0.038);
       for (let i = -2; i <= 2; i++) box(g, ivory, i * 0.031, -0.136, 0.254, 0.023, 0.047, 0.019);
     }
     if (id !== 66) {
       ball(g, hair, 0, 0.138, -0.056, 0.322, 0.243, 0.293);
-      for (let i = -3; i <= 3; i++) {
-        const a = i * 0.39;
-        gem(
-          g,
-          hair,
-          0.254 * Math.sin(a),
-          0.186 + 0.033 * Math.cos(i + id),
-          0.237 * Math.cos(a),
-          0.115,
-          0.126 + 0.016 * Math.sin(i),
-          0.075,
-          0,
-          a,
-          0.22,
-        );
+      if (!helm || id === 90) {
+        for (let i = -5; i <= 5; i++) {
+          const a = i * 0.3, dir = i < (id % 5) - 2 ? -1 : 1,
+            tip = 0.117 + 0.028 * Math.cos(i * 1.73 + id) - 0.0045 * i ** 2;
+          const lock = fixed(g, 0, 0, 0, a);
+          sweep(lock, hair, [
+            [-dir * 0.067, 0.343, 0.049, 0.009],
+            [-dir * 0.054, 0.274, 0.177, 0.075],
+            [0, 0.184, 0.229, 0.069],
+            [dir * 0.071, tip, 0.267, 0.003],
+          ], 11);
+        }
       }
       for (let d of sides) {
         if (long)
@@ -552,30 +703,35 @@ export function model(card) {
       }
     }
     if (is(5, 11, 16, 25, 35, 42, 43, 55, 61, 80, 82)) {
-      for (let i = -3; i <= 3; i++)
-        gem(
-          g,
-          hair,
-          i * 0.051,
-          -0.231,
-          0.173,
-          0.095,
-          (id === 80 ? 0.43 : 0.25) - Math.abs(i) * 0.041,
-          0.104,
-          -0.17,
-          0,
-          -i * 0.09,
-        );
-      for (let d of sides) gem(g, hair, d * 0.08, -0.1, 0.256, 0.135, 0.047, 0.044, 0, 0, -d * 0.27);
+      for (let i = -4; i <= 4; i++) {
+        const x = i * 0.047;
+        sweep(g, hair, [
+          [x * 1.23, -0.06, 0.169 - 0.005 * i * i, 0.062],
+          [x, -0.207, 0.202 - 0.005 * i * i, 0.087],
+          [x * 0.9, -0.313, 0.258 - 0.005 * i * i, 0.054],
+          [x * 0.57 + 0.022, (id === 80 ? -0.65 : -0.492) + Math.abs(i) * 0.031, 0.321, 0.003],
+        ]);
+      }
+      for (const d of sides)
+        sweep(g, hair, [
+          [0, -0.101, 0.265, 0.028],
+          [d * 0.076, -0.112, 0.281, 0.046],
+          [d * 0.164, -0.152, 0.24, 0.025],
+          [d * 0.214, -0.131, 0.224, 0.002],
+        ]);
     }
     if (helm && id !== 90) {
+      ball(g, base, 0, 0.252, 0, 0.263, 0.152, 0.263);
       cone(g, base, 0, 0.202, 0, 0.333, 0.233, 0.24);
       cone(g, gold, 0, 0.099, 0, 0.338, 0.338, 0.037);
       for (let d of sides) {
         box(g, base, d * 0.248, -0.027, 0.153, 0.098, 0.292, 0.125, 0, d * 0.34);
         if (is(5, 84, 97, 99)) gem(g, light, d * 0.335, 0.224, 0.031, 0.062, 0.21, 0.071, 0, 0, -d * 0.53);
       }
-      if (id !== 5) gem(g, accent, 0, 0.36, -0.054, 0.057, 0.21, 0.173, -0.61);
+      if (id !== 5)
+        for (let i = 0; i < 5; i++)
+          plume(g, accent, 0, 0.364, -0.049 - i * 0.029,
+            0.036, 0.198, 0.078, -i * 0.365 - 0.174);
     }
     if (is(68, 79)) ring(g, gold, 0, 0.23, -0.31, 0.372, 0.019);
     if (id === 68) {
@@ -628,10 +784,24 @@ export function model(card) {
       );
       cone(g, gold, 0, 0.345, 0, 0.25, 0.232, 0.047);
       gem(g, glow, 0, 0.369, 0.247, 0.06, 0.089, 0.044);
+      ring(g, gold, 0, 0.218, 0, 0.457, 0.017, PI / 2, 0.082);
+      if (id === 80) {
+        for (let i = 0; i < 12; i++) {
+          const a = i * TAU / 12, r = i % 2 ? 0.145 : 0.21;
+          gem(g, light, (i % 2 ? 0.044 : 0) + r * Math.sin(a),
+            i % 2 ? 0.607 : 0.461, r * Math.cos(a), 0.019, 0.037, 0.019, 0, a);
+        }
+      }
     }
     if (is(40, 74, 6, 62, 22)) {
       ball(g, base, 0, 0.066, -0.083, 0.383, 0.409, 0.339);
       ring(g, accent, 0, 0.012, 0.083, 0.309, 0.064);
+      ring(g, base, 0, 0.012, 0.107, 0.268, 0.018);
+      for (let i = 0; i < 32; i++) {
+        const a = i * PI / 16;
+        ball(g, light, 0.324 * Math.cos(a), 0.012 + 0.324 * Math.sin(a),
+          0.145, 0.015, 0.006, 0.005, 0, 0, a + PI / 2);
+      }
       fang(g, base, 0, 0.245, -0.14, 0, 0.033, -0.45, 0.214);
     }
     if (is(41, 50, 47)) {
@@ -723,7 +893,13 @@ export function model(card) {
     } else humanHead(g);
     if (is(18, 96, 98)) crown(g, 0.269, 0.203);
     if (is(18, 96)) ball(g, gold, 0, 0.49, -0.15, 0.22, 0.22, 0.048);
-    if (id === 0) ring(g, gold, 0, 0.125, 0, 0.29, 0.034, PI / 2);
+    if (id === 0) {
+      ring(g, gold, 0, 0.168, 0, 0.279, 0.028, PI / 2);
+      for (const d of sides) {
+        ring(g, gold, 0.057 * d, 0.194, 0.259, 0.053, 0.014);
+        plume(g, base, 0.148 * d, 0.293, -0.129, 0.036, 0.282, 0.029, -0.854, 0, -d * 0.306);
+      }
+    }
     if (id === 1) {
       cone(g, dark, 0, 0.254, 0, 0.442, 0.435, 0.033, 16, 0, 0, -0.16);
       cone(g, dark, 0, 0.359, 0, 0.244, 0.181, 0.203);
@@ -767,6 +943,8 @@ export function model(card) {
     } else if (is(40, 50, 51)) {
       cone(g, 0xb16a2a, 0, -0.179, 0.034, 0.137, 0.18, 0.163);
       ring(g, 0xe2ad5b, 0, -0.065, 0.034, 0.128, 0.019);
+      for (let i = 0; i < 4; i++)
+        ring(g, 0xe2ad5b, 0, -0.239 + i * 0.044, 0.034, 0.144 + 0.012 * i, 0.009, PI / 2);
       for (let j = -1; j <= 1; j++)
         ball(g, j ? 0xd42828 : ivory, j * 0.086, -0.093, 0.034, 0.052, 0.062, 0.052);
     } else if (id === 41) {
@@ -823,41 +1001,90 @@ export function model(card) {
           [-0.19, 0.118, 0.08, 0.105],
           [-0.43, 0.155, 0.17, 0.052],
         ]);
-        for (let d of sides) gem(g, accent, -0.56, 0.22 + d * 0.082, 0.188, 0.2, 0.083, 0.044, 0, 0, -d * 0.53);
+        const fins = joint(g, -0.428, 0.154, 0.169, (p, t, h) => {
+          p.rotation.x = 0.19 * Math.sin(t * 2) + 0.63 * h;
+          p.rotation.z = 0.152 * Math.cos(t * 2) - 0.41 * prepare + 0.36 * recover;
+        });
+        for (const d of sides)
+          for (let i = 0; i < 4; i++)
+            plume(fins, i % 2 ? accent : base, -0.157, 0.051 + d * (0.051 + i * 0.019), 0.018,
+              0.044, 0.213 - i * 0.01, 0.035, 0, 0, PI / 2 - d * (0.168 + i * 0.19));
+        for (let i = 0; i < 4; i++) {
+          for (let j = -2; j <= 2; j++) {
+            const a = j * 0.463, r = 0.186 - 0.012 * i;
+            plume(g, i % 2 ? accent : base, 0.025 + r * Math.sin(a), 0.499 - i * 0.071,
+              r * Math.cos(a), 0.051, 0.061, 0.023, PI, a, 0);
+          }
+        }
       } else if (skirt) {
-        const r = is(56, 81, 88) ? 0.462 : 0.331;
-        cone(g, base, 0, 0.322, 0, r, 0.165, 0.632, 12);
-        cone(g, gold, 0, 0.05, 0, r - 0.006, r - 0.019, 0.029, 12);
-        for (let i = 0; i < 12; i++) {
-          const a = (i * PI) / 6;
-          gem(
-            g,
-            i % 2 ? base : accent,
-            (Math.sin(a) * (r + 0.165)) / 2,
-            0.31,
-            (Math.cos(a) * (r + 0.165)) / 2,
-            0.073,
-            0.295,
-            0.034,
-            -Math.atan((r - 0.165) / 0.632) * Math.cos(a),
-            a,
-            Math.atan((r - 0.165) / 0.632) * Math.sin(a),
-          );
+        const gown = joint(g, 0, 0, 0, (p, t, h) => {
+          p.rotation.y = 0.023 * Math.sin(t * 1.7) - 0.251 * prepare + 0.277 * recover;
+          p.scale.x = p.scale.z = 1 + 0.094 * h + 0.067 * recover;
+        });
+        const r = is(56, 81, 88) ? 0.462 : 0.331, folds = 8 + (id % 5);
+        // Fluting becomes deeper and wider as the hem falls away from the waist.
+        function dress(u, v, inset) {
+          const a = TAU * u, wave = Math.cos(a * folds - v * 0.85),
+            radius = 0.169 + (r - 0.169) * (1 - v) ** 1.48 + 0.026 * wave * (1 - v) + inset;
+          return [Math.sin(a) * radius, 0.632 * v + 0.018 + 0.013 * wave * (1 - v), Math.cos(a) * radius];
+        }
+        bake(gown, surface(8 * folds, 18, (u, v) => dress(u, v, 0)), base);
+        for (const offset of [0.042, 0.123])
+          bake(gown, surface(8 * folds, 2, (u, v) => dress(u, offset + 0.022 * v, 0.006)), gold);
+        for (let i = 0; i < folds; i++) {
+          const [x, y, z] = dress((i + 0.033) / folds, 0.258, 0.004);
+          gem(gown, accent, x, y, z, 0.046, 0.067, 0.013, 0, Math.atan2(x, z));
+          const line = Array.from({ length: 13 }, (_, j) => {
+            const v = 0.38 + j * 0.046;
+            return [...dress((i + 0.85 * v / TAU) / folds, v, 0.001), (1 - v) * 0.017];
+          });
+          sweep(gown, accent, line, 6);
         }
       } else
-        for (let d of sides) {
-          const x = d * 0.132,
-            z = d * 0.084;
-          cone(g, dark, x, 0.361, z, 0.083, 0.107, 0.39);
-          cone(g, id === 1 ? 0x6c3820 : base, x, 0.183, z, 0.085, 0.108, 0.296);
-          cone(g, gold, x, 0.302, z, 0.109, 0.109, 0.031);
-          ball(g, dark, x, 0.078, z + 0.042, 0.105, 0.083, 0.149);
+        for (const d of sides) {
+          const thigh = joint(g, d * 0.104, 0.527, d * 0.047, (p, t, h) => {
+            p.rotation.x = -d * (0.152 + 0.412 * h - 0.213 * prepare) - 0.203 * h;
+            p.rotation.z = d * (0.142 + 0.185 * h);
+          });
+          ball(thigh, dark, 0, -0.083, 0, 0.103, 0.161, 0.109);
+          const boot = joint(thigh, 0, -0.19, 0, (p, t, h) => {
+            p.rotation.x = 0.086 + 0.426 * prepare + 0.27 * h + (d > 0 ? 0.37 : 0.23) * recover;
+            p.rotation.z = -d * (0.091 + 0.069 * h);
+          });
+          const hide = id === 1 ? 0x6c3820 : base;
+          sweep(boot, hide, [
+            [0, -0.021, 0, 0.108], [0, -0.107, -0.011, 0.104],
+            [0, -0.217, 0, 0.084], [0, -0.256, 0.078, 0.081],
+          ]);
+          ball(boot, armor ? 0x8a9baa : hide, 0, -0.019, 0.018, 0.108, 0.107, 0.113);
+          ring(boot, gold, 0, -0.036, 0, 0.109, 0.015, PI / 2);
+          ball(boot, dark, 0, -0.295, 0.055, 0.113, 0.047, 0.148);
+          ball(boot, hide, 0, -0.249, 0.073, 0.111, 0.067, 0.148);
+          ring(boot, gold, 0, -0.196, 0, 0.09, 0.011, PI / 2);
+          box(boot, gold, 0, -0.184, 0.09, 0.061, 0.043, 0.015);
         }
     }
-    cone(g, is(8, 11, 15, 93) ? skin : base, 0, 0.76, 0, 0.178, 0.27, 0.444);
-    cone(g, dark, 0, 0.58, 0, 0.196, 0.207, 0.089);
+    const bare = is(8, 11, 15, 93);
+    bake(g, surface(40, 20, (u, v) => {
+      const a = TAU * u, radius = 0.193 + 0.055 * v + 0.031 * Math.sin((v - 0.49) * TAU);
+      return [Math.sin(a) * radius, 0.518 + 0.461 * v, Math.cos(a) * radius * 0.91];
+    }), bare ? skin : base);
+    cone(g, dark, 0, 0.58, 0, 0.202, 0.209, 0.089);
+    for (const d of sides) {
+      ring(g, gold, 0, 0.58 + d * 0.039, 0, 0.208, 0.008, PI / 2);
+      if (!bare) {
+        sweep(g, accent, [
+          [d * 0.076, 0.601, 0.17, 0.009], [d * 0.061, 0.715, 0.189, 0.016],
+          [d * 0.105, 0.818, 0.224, 0.024], [d * 0.201, 0.946, 0.183, 0.034],
+        ]);
+        for (let j = 0; j < 3; j++)
+          ball(g, gold, d * 0.026, 0.674 + 0.064 * j, 0.177 + j * 0.032, 0.014, 0.014, 0.014);
+      }
+    }
     box(g, gold, 0, 0.58, 0.2, 0.118, 0.078, 0.026);
+    gem(g, accent, 0, 0.58, 0.218, 0.044, 0.029, 0.013);
     cone(g, accent, 0, 0.974, 0, 0.28, 0.146, 0.101);
+    ring(g, gold, 0, 0.924, 0, 0.278, 0.012, PI / 2);
     gem(g, gold, 0, 0.918, 0.268, 0.084, 0.113, 0.026);
     gem(g, glow, 0, 0.924, 0.298, 0.046, 0.062, 0.018);
     if (id === 45) {
@@ -904,36 +1131,44 @@ export function model(card) {
         0,
         0.96,
         -0.19,
-        (p, t, h) => (p.rotation.x = 0.27 + 0.061 * Math.sin(t * 2) + 0.34 * h),
+        (p, t, h) => (p.rotation.x = 0.34 + 0.061 * Math.sin(t * 2) + 0.43 * h + 0.37 * recover),
       );
-      for (let j = -2; j <= 2; j++)
-        box(
-          cape,
-          id === 40 ? base : accent,
-          j * 0.122,
-          -0.448,
-          0.021 * Math.abs(j),
-          0.17,
-          0.9,
-          0.034,
-          0,
-          j * 0.11,
-          j * 0.095,
-        );
+      const cloth = (u, v, offset) => {
+        const a = 2 * u - 1, edge = Math.abs(a),
+          ripple = Math.cos(a * 3 * PI + v * 1.23);
+        return [
+          a * (0.271 + v * 0.264),
+          -v * (0.953 - 0.121 * edge ** 3 + 0.021 * ripple),
+          0.132 * a * a - 0.117 * v * v + (0.022 + v * 0.047) * ripple + offset,
+        ];
+      };
+      bake(cape, surface(60, 24, (u, v) => cloth(u, v, 0), false), id === 40 ? base : accent);
+      for (const d of sides) {
+        const edge = Array.from({ length: 18 }, (_, i) => [...cloth((1 + d) / 2, i / 17, 0), 0.011]);
+        sweep(cape, gold, edge, 8);
+      }
+      for (const v of [0.93, 0.98]) {
+        const trim = Array.from({ length: 49 }, (_, i) => [...cloth(i / 48, v, -0.003), 0.008]);
+        sweep(cape, gold, trim, 7);
+      }
     }
     if (is(46, 47, 93, 67, 96)) wings(g, 0.88, -0.19, is(46, 47) ? 'fairy' : 'angel', 0.77);
     if (!is(63, 71))
       specialHead(
         joint(g, 0, 1.271, 0, (p, t, h) => {
-          p.rotation.y = 0.13 * Math.sin(t * 1.4);
-          p.rotation.x = 0.06 * Math.cos(t * 2) + 0.17 * h;
+          p.rotation.y = 0.13 * Math.sin(t * 1.4) + (sweepStrike ? 0.49 : 0.17) * (h - prepare);
+          p.rotation.x = 0.06 * Math.cos(t * 2) - 0.093 * h + 0.12 * prepare;
         }),
       );
     for (let d of sides)
       for (let j = 0; j < (id === 98 ? 2 : 1); j++) {
         const arm = joint(g, d * 0.273, 0.894 - j * 0.152, 0, (p, t, h) => {
-          p.rotation.x = -0.18 - 0.1 * Math.sin(t * 2 + d) - h * (d === 1 ? 1.1 : 0.46);
-          p.rotation.z = d * (0.28 + j * 0.64 + 0.073 * Math.sin(t * 2) + h * 0.19);
+          const reach = d > 0 ? 1 : overhead || sweepStrike ? 0.24 : 0.92,
+            swing = overhead && d > 0 ? 1.92 * prepare : 0.34 * prepare;
+          p.rotation.x = -0.182 - 0.1 * Math.sin(t * 2 + d) - swing - reach * h * (0.87 + arc);
+          p.rotation.y = d * ((sweepStrike ? 0.49 : 0.11) * prepare - (sweepStrike ? 0.95 : 0.23) * h);
+          p.rotation.z = d * (0.28 + j * 0.64 + 0.073 * Math.sin(t * 2)
+            + (sweepStrike || overhead ? 0.16 : 0.64) * h + 0.19 * recover);
         });
         ball(arm, armor ? 0x8a9baa : base, 0, -0.034, 0, 0.132, 0.132, 0.14);
         cone(arm, armor ? gold : accent, 0, -0.098, 0, 0.132, 0.126, 0.036);
@@ -943,10 +1178,19 @@ export function model(card) {
           [0, -0.342, 0.179, 0.062],
         ]);
         ball(arm, gold, 0, -0.329, 0.142, 0.081, 0.081, 0.052);
-        ball(arm, skin, 0, -0.34, 0.216, 0.087, 0.078, 0.095);
+        const hand = armor ? 0x8a9baa : skin;
+        ball(arm, hand, 0, -0.34, 0.216, 0.082, 0.078, 0.086);
+        ball(arm, hand, -d * 0.055, -0.304, 0.256, 0.036, 0.048, 0.038, -0.53);
+        for (let finger = 0; finger < 4; finger++)
+          ball(arm, hand, d * 0.018, -0.302 - finger * 0.029,
+            0.278 - 0.005 * (finger - 1) ** 2, 0.057, 0.022, 0.031);
+        ring(arm, gold, 0, -0.327, 0.164, 0.077, 0.009, 0.23);
+        ring(arm, accent, 0, -0.31, 0.088, 0.084, 0.012, 0.23);
         if (d === 1 && !j) {
-          const held = joint(arm, 0.022, -0.34, 0.262);
-          held.rotation.z = -0.62;
+          const held = joint(arm, 0.022, -0.34, 0.262, (p, t, h) => {
+            p.rotation.z = -0.62 + (sweepStrike ? 0.71 : 0.31) * h;
+            p.rotation.x = h * (overhead ? 2.41 : sweepStrike ? 2.14 : 1.36) + 0.46 * prepare;
+          });
           prop(held);
         }
         if (d === -1 && armor) {
@@ -959,6 +1203,15 @@ export function model(card) {
   function spider(g) {
     ball(g, base, 0, 0.45, -0.24, 0.36, 0.36, 0.424);
     ball(g, base, 0, 0.421, 0.23, 0.275, 0.25, 0.263);
+    for (let i = 0; i < 8; i++) {
+      const a = i * PI / 4;
+      sweep(g, accent, [
+        [0, 0.813, -0.24, 0.024],
+        [0.212 * Math.sin(a), 0.747, -0.24 + 0.243 * Math.cos(a), 0.018],
+        [0.362 * Math.sin(a), 0.45, -0.24 + 0.42 * Math.cos(a), 0.005],
+      ]);
+      ball(g, glow, 0.269 * Math.sin(a), 0.683, -0.24 + 0.324 * Math.cos(a), 0.044, 0.046, 0.044);
+    }
     if (id === 76) person(joint(g, 0, -0.054, 0.191), true);
     else {
       eyes(g, 0.108, 0.465, 0.459, 1.12, true);
@@ -993,7 +1246,7 @@ export function model(card) {
         let a = (i * PI) / 4;
         const arm = joint(g, 0, 0.283, 0, (p, t, h) => {
           p.rotation.y = a + 0.09 * Math.sin(t * 2 + i);
-          p.rotation.z = 0.08 * Math.cos(t * 2 + i) + 0.35 * h;
+          p.rotation.z = 0.08 * Math.cos(t * 2 + i) + (0.43 + (i % 3) * 0.22) * h - 0.19 * prepare;
         });
         sweep(arm, base, [
           [0, 0, 0, 0.183],
@@ -1009,12 +1262,32 @@ export function model(card) {
       ball(g, base, 0, 0.444, 0, 0.46, 0.411, 0.89);
       ball(g, accent, 0, 0.288, 0.127, 0.411, 0.23, 0.755);
       eyes(g, 0.23, 0.458, 0.722, 1.18, true);
-      for (let d of sides) {
-        gem(g, base, d * 0.46, 0.303, 0.17, 0.32, 0.098, 0.19, 0, 0, -d * 0.32);
-        gem(g, base, d * 0.21, 0.575, -0.84, 0.35, 0.101, 0.179, 0, 0, d * 0.42);
+      for (const d of sides) {
+        plume(g, base, d * 0.468, 0.303, 0.17, 0.193, 0.39, 0.096, 0, 0, -d * 1.87);
+        plume(g, base, d * 0.21, 0.575, -0.84, 0.181, 0.351, 0.102, 0, 0, -d * 1.15);
       }
-      rock(g, 0x52784b, 0, 0.791, 0, 0.283, 0.123, 0.35);
-      cone(g, 0x28462d, 0, 0.981, 0, 0.129, 0.006, 0.352);
+      // A miniature wooded island, with a fringe of foam where it meets the sea.
+      ball(g, 0x52784b, 0, 0.796, 0, 0.293, 0.124, 0.364);
+      for (let i = 0; i < 11; i++) {
+        const a = i * TAU / 11;
+        rock(g, 0x77887b, 0.265 * Math.cos(a), 0.784, 0.326 * Math.sin(a), 0.053, 0.067, 0.088);
+      }
+      for (let i = -1; i <= 1; i++) {
+        const k = i === 0 ? 1 : 0.7;
+        cone(g, 0x714234, i * 0.14, 0.914, -0.076 * i, 0.032, 0.026, 0.19);
+        for (let j = 0; j < 3; j++) {
+          const r = (0.157 - j * 0.028) * k;
+          cone(g, [0x154535, 0x297551, 0x56ad51][j], i * 0.14, 0.923 + j * 0.119 * k,
+            -0.076 * i, r, 0.003, 0.272 * k);
+        }
+      }
+      for (let j = -3; j <= 3; j++) {
+        const x = j * 0.081;
+        sweep(g, 0x277d9a, [
+          [x * 0.5, 0.064, 0.069, 0.012], [x, 0.089 + x * x, 0.621 - x * x, 0.015],
+          [x, 0.261, 0.886 - 2 * x * x, 0.006],
+        ]);
+      }
     } else {
       let pts = [];
       for (let i = 0; i < 32; i++) {
@@ -1023,9 +1296,16 @@ export function model(card) {
         pts.push([r * Math.cos(a), 0.145 + i * 0.011, r * Math.sin(a), 0.036 + i * 0.0055]);
       }
       pts.push([0, 0.76, -0.19, 0.177], [0.118, 1.067, 0.031, 0.149], [0, 1.192, 0.209, 0.141]);
-      sweep(g, base, pts, 11);
+      sweep(g, base, pts, 24);
+      // Staggered dorsal scales follow the shrinking outer diameter of the coil.
+      for (let i = 3; i < 32; i++) {
+        const [x, y, z, r] = pts[i], a = i * 0.28;
+        plume(g, i % 3 ? accent : base, x + r * 0.63 * Math.cos(a), y + 0.62 * r,
+          z + r * 0.63 * Math.sin(a), r * 0.403, r * 0.779, r * 0.291, 0, PI / 2 - a, -0.783);
+      }
+
       const head = joint(g, 0, 1.19, 0.21, (p, t, h) => {
-        p.rotation.y = 0.19 * Math.sin(t * 2);
+        p.rotation.y = 0.19 * Math.sin(t * 2) + 0.42 * (prepare - recover);
         p.rotation.x = 0.09 * Math.cos(t * 2) + 0.37 * h;
       });
       animalHead(head, 'serpent');
@@ -1064,16 +1344,18 @@ export function model(card) {
     person(joint(body, 0, 0.19, -0.2), true);
   } else person(body);
   for (const [g, batches] of parts)
-    batches.forEach(({ v, c }, i) => {
+    batches.forEach(({ v, c, n, idx }, i) => {
       if (!v.length) return;
       const geo = new T.BufferGeometry();
       geo.setAttribute('position', new T.Float32BufferAttribute(v, 3));
       geo.setAttribute('color', new T.Float32BufferAttribute(c, 3));
-      geo.computeVertexNormals();
-      const mesh = new T.Mesh(geo, i ? shine : matte);
+      geo.setAttribute('normal', new T.Float32BufferAttribute(n, 3));
+      geo.setIndex(idx);
+      const mesh = new T.Mesh(geo, materials[i]);
       mesh.castShadow = true;
       g.add(mesh);
     });
+  parts.clear();
   // Normalize around the stance so strike animation always pivots at the feet.
   for (const f of anims) f(0, 0);
   const bounds = new T.Box3().setFromObject(body),
@@ -1085,7 +1367,11 @@ export function model(card) {
   root.name = name;
   root.userData.animate = (time, progress = 0) => {
     const t = time + id * 0.59,
-      h = progress > 0 && progress < 1 ? Math.sin(PI * progress) : 0;
+      step = (a, b) => T.MathUtils.smoothstep(progress, a, b),
+      h = step(0.2, 0.48) * (1 - step(0.52, 0.94));
+    prepare = step(0, 0.19) * (1 - step(0.19, 0.45));
+    recover = step(0.51, 0.71) * (1 - step(0.71, 1));
+    spin = whirl && progress < 0.59 ? TAU * step(0.08, 0.59) : 0;
     for (const f of anims) f(t, h);
   };
   root.userData.animate(0);
